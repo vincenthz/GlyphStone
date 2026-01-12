@@ -57,7 +57,7 @@ impl PdfRenderer {
         cx.refresh_windows();
     }
 
-    pub fn zoom_plus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn zoom_plus(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let Some(pdf) = &self.pdf else {
             return;
         };
@@ -68,7 +68,7 @@ impl PdfRenderer {
         window.refresh();
     }
 
-    pub fn zoom_minus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn zoom_minus(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
         let Some(pdf) = &self.pdf else {
             return;
         };
