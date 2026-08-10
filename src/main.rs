@@ -8,7 +8,7 @@ use gpui::{
     App, Application, Bounds, Context, Image, ImageFormat, ImageSource, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, rgb, size,
 };
-use hayro::RenderSettings;
+use hayro::{RenderSettings, vello_cpu::color::palette::css::WHITE};
 
 use crate::read_pdf::Pdf;
 
@@ -31,7 +31,10 @@ impl PdfRenderer {
             return;
         }
         self.index -= 1;
-        self.image = Some(pdf_to_image(pdf, self.index - 1, self.scale));
+        match pdf_to_image(pdf, self.index - 1, self.scale) {
+            Ok(image) => self.image = Some(image),
+            Err(e) => eprintln!("failed to render page {}: {e}", self.index),
+        }
         window.refresh();
     }
 
@@ -44,14 +47,20 @@ impl PdfRenderer {
             return;
         }
         self.index += 1;
-        self.image = Some(pdf_to_image(pdf, self.index - 1, self.scale));
+        match pdf_to_image(pdf, self.index - 1, self.scale) {
+            Ok(image) => self.image = Some(image),
+            Err(e) => eprintln!("failed to render page {}: {e}", self.index),
+        }
         window.refresh();
     }
 
     pub fn set_file(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
         println!("Selected file: {:?}", path);
         let pdf = read_pdf::Pdf::from_file(path).unwrap();
-        self.image = Some(pdf_to_image(&pdf, self.index - 1, self.scale));
+        match pdf_to_image(&pdf, self.index - 1, self.scale) {
+            Ok(image) => self.image = Some(image),
+            Err(e) => eprintln!("failed to render page {}: {e}", self.index),
+        }
         self.pdf = Some(pdf);
         self.index = 1;
         cx.refresh_windows();
@@ -64,7 +73,10 @@ impl PdfRenderer {
 
         self.scale += 0.1;
         println!("scale: {}", self.scale);
-        self.image = Some(pdf_to_image(&pdf, self.index - 1, self.scale));
+        match pdf_to_image(pdf, self.index - 1, self.scale) {
+            Ok(image) => self.image = Some(image),
+            Err(e) => eprintln!("failed to render page {}: {e}", self.index),
+        }
         window.refresh();
     }
 
@@ -75,7 +87,10 @@ impl PdfRenderer {
 
         self.scale -= 0.1;
         println!("scale: {}", self.scale);
-        self.image = Some(pdf_to_image(&pdf, self.index - 1, self.scale));
+        match pdf_to_image(pdf, self.index - 1, self.scale) {
+            Ok(image) => self.image = Some(image),
+            Err(e) => eprintln!("failed to render page {}: {e}", self.index),
+        }
         window.refresh();
     }
 }
@@ -155,20 +170,27 @@ impl Render for PdfRenderer {
             )
             .when_some(self.image.clone(), |this, image| {
                 let source = ImageSource::Image(image);
+                // The image needs a parent with a *definite* size: `w_full`/`h_full` are
+                // percentages, and gpui only falls back to the image's intrinsic size when
+                // width/height are `Length::Auto`. `flex_1` + `w_full` give the wrapper a
+                // definite size within the root's `size_full`.
                 let i = gpui::img(source)
-                    //.w(gpui::relative(1.))
-                    //.max_w(px(900.))
-                    //.h(px(1000.))
                     .w_full()
                     .h_full()
-                    //.h(gpui::relative(0.8))
-                    .object_fit(gpui::ObjectFit::Cover);
-                this.child(div().child(i.bg(rgb(0xffffff))))
+                    .object_fit(gpui::ObjectFit::Contain);
+                this.child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .child(i.bg(rgb(0xffffff))),
+                )
             })
     }
 }
 
-fn pdf_to_image(pdf: &Pdf, index: usize, scale: f32) -> Arc<Image> {
+fn pdf_to_image(pdf: &Pdf, index: usize, scale: f32) -> anyhow::Result<Arc<Image>> {
     let page = &pdf.pages()[index];
     let image = if USE_SVG {
         let svg = read_pdf::render_page_svg(pdf.interpreter_settings(), page);
@@ -178,13 +200,17 @@ fn pdf_to_image(pdf: &Pdf, index: usize, scale: f32) -> Arc<Image> {
         let render_settings = RenderSettings {
             x_scale: scale,
             y_scale: scale,
+            // hayro 0.4 always filled the page with white; 0.7 made it configurable and
+            // defaults to transparent, which leaves pages that don't paint their own
+            // background invisible.
+            bg_color: WHITE,
             ..RenderSettings::default()
         };
-        let png = read_pdf::render_page_png(pdf.interpreter_settings(), &render_settings, page);
+        let png = read_pdf::render_page_png(pdf.interpreter_settings(), &render_settings, page)?;
         let image = Image::from_bytes(ImageFormat::Png, png);
         image
     };
-    Arc::new(image)
+    Ok(Arc::new(image))
 }
 
 fn main() -> anyhow::Result<()> {
