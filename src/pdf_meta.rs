@@ -94,7 +94,7 @@ pub fn extract_outline(pdf: &Pdf, page_ids: &HashMap<ObjectIdentifier, usize>) -
     let Some(outlines) = catalog.get::<Dict<'_>>(b"Outlines") else {
         return Vec::new();
     };
-    let named_dests = collect_named_dests(&catalog);
+    let named_dests = collect_named_dests(&catalog, page_ids);
     let mut visited = HashSet::new();
     extract_outline_siblings(&outlines, b"First", page_ids, &named_dests, &mut visited, 0)
 }
@@ -201,7 +201,7 @@ pub fn extract_all_links(
     let xref = pdf.xref();
     let named_dests = xref
         .get::<Dict<'_>>(xref.root_id())
-        .map(|cat| collect_named_dests(&cat))
+        .map(|cat| collect_named_dests(&cat, page_ids))
         .unwrap_or_default();
 
     pdf.pages()
@@ -274,13 +274,27 @@ fn resolve_dest_object(
 ) -> Option<usize> {
     match obj {
         Object::Array(arr) => resolve_dest_array(&arr, page_ids),
-        Object::String(s) => named_dests.get(s.as_bytes()).copied(),
-        Object::Name(n) => named_dests.get(n.as_ref()).copied(),
-        Object::Dict(d) => d
-            .get::<Array<'_>>(b"D")
-            .and_then(|arr| resolve_dest_array(&arr, page_ids)),
+        Object::String(s) => lookup_named_dest(s.as_bytes(), named_dests),
+        Object::Name(n) => lookup_named_dest(n.as_ref(), named_dests),
+        Object::Dict(d) => {
+            if let Some(arr) = d.get::<Array<'_>>(b"D")
+                && let Some(idx) = resolve_dest_array(&arr, page_ids)
+            {
+                return Some(idx);
+            }
+            // Fallback: destination dictionary pointing directly to a page object.
+            d.obj_id().and_then(|id| page_ids.get(&id).copied())
+        }
         _ => None,
     }
+}
+
+fn lookup_named_dest(key: &[u8], named_dests: &HashMap<Vec<u8>, usize>) -> Option<usize> {
+    if let Some(&idx) = named_dests.get(key) {
+        return Some(idx);
+    }
+    let decoded = decode_pdf_text_string(key);
+    named_dests.get(decoded.as_bytes()).copied()
 }
 
 fn resolve_dest_array(
@@ -294,24 +308,61 @@ fn resolve_dest_array(
             return Some(idx);
         }
     }
+    if let Some(Object::Dict(d)) = arr.iter::<Object<'_>>().next()
+        && let Some(id) = d.obj_id()
+        && let Some(&idx) = page_ids.get(&id)
+    {
+        return Some(idx);
+    }
     // Some PDFs use a 0-based integer page index directly.
     arr.iter::<usize>().next()
 }
 
-fn collect_named_dests(catalog: &Dict<'_>) -> HashMap<Vec<u8>, usize> {
+fn resolve_named_dest_value(
+    val_obj: Object<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+) -> Option<usize> {
+    match val_obj {
+        Object::Array(arr) => resolve_dest_array(&arr, page_ids),
+        Object::Dict(d) => d
+            .get::<Array<'_>>(b"D")
+            .and_then(|arr| resolve_dest_array(&arr, page_ids))
+            .or_else(|| d.obj_id().and_then(|id| page_ids.get(&id).copied())),
+        _ => None,
+    }
+}
+
+fn collect_named_dests(
+    catalog: &Dict<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+) -> HashMap<Vec<u8>, usize> {
     let mut map = HashMap::new();
-    // PDF 1.2+ /Names -> /Dests name tree
+
+    // PDF 1.1 /Catalog -> /Dests dictionary
+    if let Some(dests_dict) = catalog.get::<Dict<'_>>(b"Dests") {
+        for key in dests_dict.keys() {
+            if let Some(val_obj) = dests_dict.get::<Object<'_>>(key.as_ref())
+                && let Some(idx) = resolve_named_dest_value(val_obj, page_ids)
+            {
+                map.insert(key.as_ref().to_vec(), idx);
+            }
+        }
+    }
+
+    // PDF 1.2+ /Catalog -> /Names -> /Dests name tree
     if let Some(names) = catalog.get::<Dict<'_>>(b"Names")
         && let Some(dests_tree) = names.get::<Dict<'_>>(b"Dests")
     {
         let mut visited = HashSet::new();
-        walk_dest_name_tree(&dests_tree, &mut map, &mut visited, 0);
+        walk_dest_name_tree(&dests_tree, page_ids, &mut map, &mut visited, 0);
     }
+
     map
 }
 
 fn walk_dest_name_tree(
     node: &Dict<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
     out: &mut HashMap<Vec<u8>, usize>,
     visited: &mut HashSet<ObjectIdentifier>,
     depth: usize,
@@ -332,18 +383,16 @@ fn walk_dest_name_tree(
                 Object::Name(n) => n.as_ref().to_vec(),
                 _ => continue,
             };
-            // Store integer page destinations if present; object-ref destinations are resolved
-            // via the page_ids map when needed.
-            if let Object::Array(arr) = val_obj
-                && let Some(idx) = arr.iter::<usize>().next()
-            {
+            if let Some(idx) = resolve_named_dest_value(val_obj, page_ids) {
+                let decoded = decode_pdf_text_string(&key_bytes);
                 out.insert(key_bytes, idx);
+                out.entry(decoded.into_bytes()).or_insert(idx);
             }
         }
     }
     if let Some(kids) = node.get::<Array<'_>>(b"Kids") {
         for kid in kids.iter::<Dict<'_>>() {
-            walk_dest_name_tree(&kid, out, visited, depth + 1);
+            walk_dest_name_tree(&kid, page_ids, out, visited, depth + 1);
         }
     }
 }
@@ -419,5 +468,58 @@ mod tests {
         assert!(link.contains(50.0, 30.0));
         assert!(!link.contains(5.0, 30.0));
         assert_eq!(link.display_label(), "https://example.com");
+    }
+
+    #[test]
+    fn resolves_outline_named_and_explicit_destinations() {
+        // Minimal valid 2-page PDF with:
+        // - Chapter 1: /Dest (chap1) resolved via /Names -> /Dests array with page ref 3 0 R
+        // - Chapter 2: /A << /S /GoTo /D (chap2) >> resolved via /Names -> /Dests dict /D with page ref 4 0 R
+        // - Chapter 3: /Dest /legacy_dest resolved via PDF 1.1 /Catalog -> /Dests dict with page ref 4 0 R
+        let mut pdf_bytes = Vec::new();
+        pdf_bytes.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        let objects: [&[u8]; 10] = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R /Names << /Dests 9 0 R >> /Dests << /legacy_dest [4 0 R /Fit] >> >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Outlines /First 6 0 R /Last 8 0 R /Count 3 >>\nendobj\n",
+            b"6 0 obj\n<< /Title (Chapter 1) /Parent 5 0 R /Next 7 0 R /Dest (chap1) >>\nendobj\n",
+            b"7 0 obj\n<< /Title (Chapter 2) /Parent 5 0 R /Prev 6 0 R /Next 8 0 R /A << /S /GoTo /D (chap2) >> >>\nendobj\n",
+            b"8 0 obj\n<< /Title (Chapter 3) /Parent 5 0 R /Prev 7 0 R /Dest /legacy_dest >>\nendobj\n",
+            b"9 0 obj\n<< /Names [(chap1) [3 0 R /XYZ 0 792 null] (chap2) 10 0 R] >>\nendobj\n",
+            b"10 0 obj\n<< /D [4 0 R /XYZ 0 700 null] >>\nendobj\n",
+        ];
+        for obj in objects {
+            offsets.push(pdf_bytes.len());
+            pdf_bytes.extend_from_slice(obj);
+        }
+        let xref_offset = pdf_bytes.len();
+        pdf_bytes.extend_from_slice(format!("xref\n0 {}\n", offsets.len()).as_bytes());
+        pdf_bytes.extend_from_slice(b"0000000000 65535 f \n");
+        for &off in &offsets[1..] {
+            pdf_bytes.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf_bytes.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                offsets.len()
+            )
+            .as_bytes(),
+        );
+
+        let pdf = Pdf::new(std::sync::Arc::new(pdf_bytes)).expect("valid minimal PDF");
+        let page_ids = build_page_id_map(&pdf);
+        assert_eq!(page_ids.len(), 2);
+
+        let outline = extract_outline(&pdf, &page_ids);
+        assert_eq!(outline.len(), 3);
+        assert_eq!(outline[0].title, "Chapter 1");
+        assert_eq!(outline[0].page_index, Some(0));
+        assert_eq!(outline[1].title, "Chapter 2");
+        assert_eq!(outline[1].page_index, Some(1));
+        assert_eq!(outline[2].title, "Chapter 3");
+        assert_eq!(outline[2].page_index, Some(1));
     }
 }

@@ -2218,7 +2218,9 @@ impl PdfViewerApp {
                                     .gap_0p5()
                                     .children(rows.into_iter().map(|row| {
                                         let key_for_toggle = row.key.clone();
+                                        let key_for_row = row.key.clone();
                                         let target_page = row.page_index;
+                                        let has_children = row.has_children;
                                         let is_current = target_page == Some(current_page);
                                         div()
                                             .id(("toc", row.id))
@@ -2235,7 +2237,25 @@ impl PdfViewerApp {
                                             } else {
                                                 rgb(0x1b1b1f)
                                             })
-                                            .hover(|s| s.bg(rgb(0x2a2a33)))
+                                            .when(target_page.is_some() || has_children, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(rgb(0x2a2a33)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, win, cx| {
+                                                            if let Some(p) = target_page {
+                                                                this.jump_to_page(p, true, win, cx);
+                                                            } else if has_children {
+                                                                let set = &mut this
+                                                                    .current_tab_mut()
+                                                                    .collapsed_outlines;
+                                                                if !set.remove(&key_for_row) {
+                                                                    set.insert(key_for_row.clone());
+                                                                }
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                            })
                                             .when(row.has_children, |d| {
                                                 d.child(
                                                     div()
@@ -2245,6 +2265,7 @@ impl PdfViewerApp {
                                                         .text_color(rgb(0xa1a1aa))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
+                                                                cx.stop_propagation();
                                                                 let set = &mut this
                                                                     .current_tab_mut()
                                                                     .collapsed_outlines;
@@ -2265,17 +2286,9 @@ impl PdfViewerApp {
                                             })
                                             .child(
                                                 div()
-                                                    .id(("toc-lbl", row.id))
                                                     .flex_1()
                                                     .min_w_0()
                                                     .overflow_hidden()
-                                                    .when_some(target_page, |d, p| {
-                                                        d.cursor_pointer().on_click(cx.listener(
-                                                            move |this, _, win, cx| {
-                                                                this.jump_to_page(p, true, win, cx);
-                                                            },
-                                                        ))
-                                                    })
                                                     .child(row.title),
                                             )
                                             .when_some(target_page, |d, p| {
