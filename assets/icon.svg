@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- macOS Sequoia deep midnight-indigo squircle gradient -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e2952"/>
+      <stop offset="52%" stop-color="#121830"/>
+      <stop offset="100%" stop-color="#0a0e1d"/>
+    </linearGradient>
+    <!-- Subtle ambient top-left glow -->
+    <radialGradient id="ambientGlow" cx="28%" cy="22%" r="65%">
+      <stop offset="0%" stop-color="#4f7cff" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#7c3aed" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0a0e1d" stop-opacity="0"/>
+    </radialGradient>
+    <!-- Inner rim specular stroke -->
+    <linearGradient id="rimGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.36"/>
+      <stop offset="45%" stop-color="#93c5fd" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <!-- Crisp ivory PDF sheet gradient -->
+    <linearGradient id="pageGrad" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e5eaf5"/>
+    </linearGradient>
+    <!-- Folded corner gradient -->
+    <linearGradient id="foldGrad" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#c7d2e8"/>
+      <stop offset="100%" stop-color="#f3f6fc"/>
+    </linearGradient>
+    <!-- Warm coral-amber accent bookmark / prism -->
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fb7185"/>
+      <stop offset="55%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <!-- Electric cyan-indigo AI spark gradient -->
+    <linearGradient id="aiGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <filter id="pageShadow" x="-15%" y="-15%" width="135%" height="135%">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#040712" flood-opacity="0.58"/>
+    </filter>
+    <filter id="sparkGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feDropShadow dx="0" dy="8" stdDeviation="16" flood-color="#38bdf8" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Apple HIG 824x824 squircle centered on 1024x1024 canvas (100px margin each side) -->
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#bgGrad)"/>
+  <rect x="100" y="100" width="824" height="824" rx="186" ry="186" fill="url(#ambientGlow)"/>
+  <rect x="102" y="102" width="820" height="820" rx="184" ry="184" fill="none" stroke="url(#rimGrad)" stroke-width="4"/>
+
+  <!-- Subtle back page for depth -->
+  <rect x="260" y="218" width="430" height="568" rx="34" fill="#94a3b8" fill-opacity="0.18" transform="rotate(-4 475 502)"/>
+
+  <!-- Primary PDF Page with folded top-right corner -->
+  <g filter="url(#pageShadow)">
+    <path d="M 304 214
+             L 582 214
+             L 724 356
+             L 724 762
+             Q 724 796 690 796
+             L 304 796
+             Q 270 796 270 762
+             L 270 248
+             Q 270 214 304 214 Z"
+          fill="url(#pageGrad)"/>
+    <!-- Folded corner flap -->
+    <path d="M 582 214
+             L 582 322
+             Q 582 356 616 356
+             L 724 356 Z"
+          fill="url(#foldGrad)"/>
+  </g>
+
+  <!-- Warm coral-amber bookmark ribbon on top-left of page -->
+  <path d="M 332 214 L 396 214 L 396 340 L 364 316 L 332 340 Z" fill="url(#accentGrad)"/>
+
+  <!-- Minimalist typographic document lines -->
+  <rect x="334" y="408" width="230" height="22" rx="11" fill="#1e293b" fill-opacity="0.82"/>
+  <rect x="334" y="462" width="322" height="16" rx="8" fill="#475569" fill-opacity="0.48"/>
+  <rect x="334" y="502" width="292" height="16" rx="8" fill="#475569" fill-opacity="0.42"/>
+  <rect x="334" y="542" width="314" height="16" rx="8" fill="#475569" fill-opacity="0.42"/>
+  <rect x="334" y="596" width="180" height="16" rx="8" fill="#6366f1" fill-opacity="0.55"/>
+  <rect x="334" y="636" width="246" height="16" rx="8" fill="#475569" fill-opacity="0.34"/>
+  <rect x="334" y="676" width="200" height="16" rx="8" fill="#475569" fill-opacity="0.30"/>
+
+  <!-- Luminous GPU + Local AI (biv) badge at bottom-right -->
+  <g filter="url(#sparkGlow)">
+    <circle cx="696" cy="696" r="112" fill="url(#aiGrad)"/>
+    <circle cx="696" cy="696" r="109" fill="none" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4"/>
+    <!-- 4-point luminous spark -->
+    <path d="M 696 620
+             C 700 668, 724 692, 772 696
+             C 724 700, 700 724, 696 772
+             C 692 724, 668 700, 620 696
+             C 668 692, 692 668, 696 620 Z"
+          fill="#ffffff"/>
+    <!-- Secondary tiny accent spark -->
+    <path d="M 754 630
+             C 756 644, 762 650, 776 652
+             C 762 654, 756 660, 754 674
+             C 752 660, 746 654, 732 652
+             C 746 650, 752 644, 754 630 Z"
+          fill="#e0f2fe" fill-opacity="0.92"/>
+  </g>
+</svg>

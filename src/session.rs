@@ -64,6 +64,12 @@ pub struct AppSession {
     pub auto_reload: bool,
     #[serde(default = "default_true")]
     pub two_page_cover: bool,
+    #[serde(default)]
+    pub ai_model: Option<String>,
+    #[serde(default = "default_true")]
+    pub ai_thinking: bool,
+    #[serde(default)]
+    pub ai_use_cpu: bool,
 }
 
 fn default_true() -> bool {
@@ -80,6 +86,9 @@ impl Default for AppSession {
             layout_mode: LayoutMode::Single,
             auto_reload: true,
             two_page_cover: true,
+            ai_model: None,
+            ai_thinking: true,
+            ai_use_cpu: false,
         }
     }
 }

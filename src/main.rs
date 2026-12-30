@@ -1,3 +1,4 @@
+mod ai_worker;
 mod button;
 mod pdf_meta;
 mod pdf_text;
@@ -5,17 +6,27 @@ mod read_pdf;
 mod session;
 mod tab;
 
+use std::collections::VecDeque;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
+use ai_worker::{
+    AiEvent, AiWorker, ContextScope, DEFAULT_CONTEXT_TOKENS, DiscoveredModel, DocContextSource,
+    build_document_prompt, discover_cached_models,
+};
 use button::Button;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, KeyBinding,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, Task, Window, WindowBounds, WindowOptions, actions, canvas,
+    App, Application, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
+    KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, OsAction, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
+    SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas,
     div, point, prelude::*, px, rgb, rgba, size,
 };
-use gpui_platform::application;
 use pdf_meta::{LinkTarget, OutlineItem, format_file_size};
 use read_pdf::{
     ExportFormat, ExportRequest, PdfWorker, ReadingTheme, RenderMode, RenderedPage, WorkerEvent,
@@ -31,6 +42,7 @@ const TOOLBAR_HEIGHT: f32 = 44.0;
 const FIND_BAR_HEIGHT: f32 = 38.0;
 const STATUS_BAR_HEIGHT: f32 = 24.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
+const AI_PANEL_WIDTH: f32 = 380.0;
 
 actions!(
     pdf_viewer,
@@ -56,6 +68,10 @@ actions!(
         CycleTheme,
         CycleLayout,
         ToggleSidebar,
+        ToggleAiPanel,
+        AiSummarize,
+        AiExplainPage,
+        AiExplainSelection,
         ToggleSearch,
         ToggleInfo,
         TogglePresentation,
@@ -75,6 +91,30 @@ enum ActiveInput {
     PageJump,
     Search,
     Password,
+    AiPrompt,
+    AiModelSpec,
+}
+
+#[derive(Clone, Debug)]
+enum AiModelStatus {
+    Unloaded,
+    Loading(String),
+    Loaded {
+        name: String,
+        backend: String,
+        context_len: usize,
+        has_mtp: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct AiMessage {
+    is_user: bool,
+    label: String,
+    thinking: String,
+    answer: String,
+    status: String,
+    show_thinking: bool,
 }
 
 struct PdfViewerApp {
@@ -99,6 +139,28 @@ struct PdfViewerApp {
     presentation_mode: bool,
     status_toast: Option<String>,
     _reload_task: Task<()>,
+    _open_url_task: Task<()>,
+    // AI Assistant (biv)
+    ai_worker: AiWorker,
+    _ai_task: Task<()>,
+    ai_panel_open: bool,
+    ai_model_status: AiModelStatus,
+    ai_model_spec: String,
+    ai_model_input_focused: bool,
+    ai_prompt_input: String,
+    ai_prompt_focused: bool,
+    ai_discovered_models: Vec<DiscoveredModel>,
+    ai_show_model_picker: bool,
+    ai_scope: ContextScope,
+    ai_thinking: bool,
+    ai_use_cpu: bool,
+    ai_messages: Vec<AiMessage>,
+    ai_generating: bool,
+    ai_next_turn_id: u64,
+    ai_active_turn_id: u64,
+    ai_chat_has_context: bool,
+    ai_context_used: usize,
+    ai_error: Option<String>,
 }
 
 impl Focusable for PdfViewerApp {
@@ -108,7 +170,12 @@ impl Focusable for PdfViewerApp {
 }
 
 impl PdfViewerApp {
-    fn new(cli_files: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        cli_files: Vec<PathBuf>,
+        open_url_rx: OpenUrlReceiver,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         window.set_window_title("gpui-hayro");
@@ -118,6 +185,34 @@ impl PdfViewerApp {
         let theme = session.theme;
         let auto_reload = session.auto_reload;
         let two_page_cover = session.two_page_cover;
+        let ai_thinking = session.ai_thinking;
+        let ai_use_cpu = session.ai_use_cpu;
+        let saved_ai_model = session.ai_model.clone().unwrap_or_default();
+        let ai_discovered_models = discover_cached_models();
+
+        let (ai_worker, ai_rx) = AiWorker::spawn();
+        let ai_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = ai_rx.recv().await {
+                let ok = this.update_in(cx, |this, _window, cx| {
+                    this.handle_ai_event(event, cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let open_url_task = cx.spawn_in(window, async move |this, cx| {
+            while let Some(path) = open_url_rx.recv().await {
+                let ok = this.update_in(cx, |this, window, cx| {
+                    this.open_path_smart(path, window, cx);
+                    cx.activate(true);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
 
         let reload_task = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -155,6 +250,27 @@ impl PdfViewerApp {
             presentation_mode: false,
             status_toast: None,
             _reload_task: reload_task,
+            _open_url_task: open_url_task,
+            ai_worker,
+            _ai_task: ai_task,
+            ai_panel_open: false,
+            ai_model_status: AiModelStatus::Unloaded,
+            ai_model_spec: saved_ai_model,
+            ai_model_input_focused: false,
+            ai_prompt_input: String::new(),
+            ai_prompt_focused: false,
+            ai_discovered_models,
+            ai_show_model_picker: false,
+            ai_scope: ContextScope::CurrentDoc,
+            ai_thinking,
+            ai_use_cpu,
+            ai_messages: Vec::new(),
+            ai_generating: false,
+            ai_next_turn_id: 1,
+            ai_active_turn_id: 0,
+            ai_chat_has_context: false,
+            ai_context_used: 0,
+            ai_error: None,
         };
 
         if !cli_files.is_empty() {
@@ -201,6 +317,10 @@ impl PdfViewerApp {
             ActiveInput::Password
         } else if self.page_input.is_some() {
             ActiveInput::PageJump
+        } else if self.ai_panel_open && self.ai_model_input_focused {
+            ActiveInput::AiModelSpec
+        } else if self.ai_panel_open && self.ai_prompt_focused {
+            ActiveInput::AiPrompt
         } else if self.find_bar_open {
             ActiveInput::Search
         } else {
@@ -272,6 +392,9 @@ impl PdfViewerApp {
         self.page_input = None;
         self.show_recent_menu = false;
         self.show_export_menu = false;
+        if self.ai_scope != ContextScope::AllDocs {
+            self.ai_chat_has_context = false;
+        }
         if self.find_bar_open && !self.search_query.is_empty() {
             let query = self.search_query.clone();
             let cs = self.search_case_sensitive;
@@ -681,7 +804,352 @@ impl PdfViewerApp {
         self.session.layout_mode = self.layout_mode;
         self.session.auto_reload = self.auto_reload;
         self.session.two_page_cover = self.two_page_cover;
+        self.session.ai_model = if self.ai_model_spec.trim().is_empty() {
+            None
+        } else {
+            Some(self.ai_model_spec.trim().to_string())
+        };
+        self.session.ai_thinking = self.ai_thinking;
+        self.session.ai_use_cpu = self.ai_use_cpu;
         self.session.save();
+    }
+
+    fn toggle_ai_panel(&mut self, cx: &mut Context<Self>) {
+        self.ai_panel_open = !self.ai_panel_open;
+        if self.ai_panel_open {
+            self.ai_discovered_models = discover_cached_models();
+            self.current_tab_mut().ensure_text_extraction_requested();
+        } else {
+            self.ai_prompt_focused = false;
+            self.ai_model_input_focused = false;
+            self.ai_show_model_picker = false;
+        }
+        cx.notify();
+    }
+
+    fn load_ai_model(&mut self, spec: String, cx: &mut Context<Self>) {
+        let trimmed = spec.trim().to_string();
+        if trimmed.is_empty() {
+            self.ai_error = Some("Enter a GGUF file path or hf.co/<owner>/<repo>[:quant].".into());
+            cx.notify();
+            return;
+        }
+        self.ai_model_spec = trimmed.clone();
+        self.ai_model_input_focused = false;
+        self.ai_show_model_picker = false;
+        self.ai_error = None;
+        self.ai_generating = false;
+        self.ai_chat_has_context = false;
+        self.ai_context_used = 0;
+        self.persist_session();
+        self.ai_worker
+            .load_model(trimmed, self.ai_use_cpu, DEFAULT_CONTEXT_TOKENS);
+        cx.notify();
+    }
+
+    fn browse_ai_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let file = rfd::AsyncFileDialog::new()
+                .set_title("Select a GGUF Model for biv")
+                .add_filter("GGUF Models", &["gguf"])
+                .add_filter("All Files", &["*"])
+                .pick_file()
+                .await;
+            if let Some(handle) = file {
+                let path_str = handle.path().display().to_string();
+                let _ = this.update_in(cx, |this, _win, cx| {
+                    this.load_ai_model(path_str, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn reset_ai_chat(&mut self, cx: &mut Context<Self>) {
+        self.ai_worker.reset_chat();
+        self.ai_messages.clear();
+        self.ai_generating = false;
+        self.ai_chat_has_context = false;
+        self.ai_context_used = 0;
+        self.ai_error = None;
+        cx.notify();
+    }
+
+    fn collect_doc_sources(&self) -> (Option<DocContextSource>, Vec<DocContextSource>) {
+        let build_source = |tab: &TabState| -> Option<DocContextSource> {
+            let doc = tab.doc.as_ref()?;
+            let pages = doc
+                .text_pages
+                .iter()
+                .map(|p| p.as_ref().map(|pt| pt.text.clone()))
+                .collect();
+            Some(DocContextSource {
+                file_name: doc.file_name(),
+                current_page: tab.page_index,
+                pages,
+                selection: tab.selected_text(),
+            })
+        };
+        let active = build_source(self.current_tab());
+        let all: Vec<DocContextSource> = self.tabs.iter().filter_map(build_source).collect();
+        (active, all)
+    }
+
+    fn send_ai_request(
+        &mut self,
+        scope: ContextScope,
+        display_label: String,
+        question: String,
+        force_new_context: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let context_len = match &self.ai_model_status {
+            AiModelStatus::Loaded { context_len, .. } => *context_len,
+            AiModelStatus::Loading(_) => {
+                self.ai_error = Some("Model is still loading…".into());
+                cx.notify();
+                return;
+            }
+            AiModelStatus::Unloaded => {
+                if !self.ai_model_spec.trim().is_empty() {
+                    self.ai_error = Some("Click Load to load the selected model first.".into());
+                } else {
+                    self.ai_error =
+                        Some("Load a GGUF model first (Browse or pick from HF cache).".into());
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        if self.ai_generating {
+            self.ai_worker.stop_generation();
+        }
+
+        // Ensure text extraction is running for all tabs if querying AllDocs.
+        if scope == ContextScope::AllDocs {
+            for tab in &mut self.tabs {
+                tab.ensure_text_extraction_requested();
+            }
+        } else {
+            self.current_tab_mut().ensure_text_extraction_requested();
+        }
+
+        let needs_context = force_new_context || !self.ai_chat_has_context;
+        let (system_prompt, user_prompt, truncated_note) = if needs_context {
+            let (active_doc, all_docs) = self.collect_doc_sources();
+            match build_document_prompt(
+                scope,
+                &question,
+                active_doc.as_ref(),
+                &all_docs,
+                context_len,
+            ) {
+                Ok(built) => (built.system_prompt, built.user_prompt, built.truncated),
+                Err(err) => {
+                    self.ai_error = Some(err);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            (String::new(), question, false)
+        };
+
+        if force_new_context {
+            self.ai_messages.clear();
+            self.ai_context_used = 0;
+        }
+
+        let turn_id = self.ai_next_turn_id;
+        self.ai_next_turn_id += 1;
+        self.ai_active_turn_id = turn_id;
+        self.ai_generating = true;
+        self.ai_chat_has_context = true;
+        self.ai_error = None;
+
+        self.ai_messages.push(AiMessage {
+            is_user: true,
+            label: if truncated_note {
+                format!("{display_label} (context truncated)")
+            } else {
+                display_label
+            },
+            thinking: String::new(),
+            answer: String::new(),
+            status: String::new(),
+            show_thinking: false,
+        });
+        self.ai_messages.push(AiMessage {
+            is_user: false,
+            label: "biv".into(),
+            thinking: String::new(),
+            answer: String::new(),
+            status: "Prefilling prompt…".into(),
+            show_thinking: false,
+        });
+
+        self.ai_worker.send_turn(
+            turn_id,
+            system_prompt,
+            user_prompt,
+            self.ai_thinking,
+            needs_context,
+        );
+        cx.notify();
+    }
+
+    fn ai_summarize(&mut self, cx: &mut Context<Self>) {
+        self.ai_panel_open = true;
+        let scope = if self.ai_scope == ContextScope::Selection
+            && self.current_tab().selected_text().is_none()
+        {
+            ContextScope::CurrentDoc
+        } else {
+            self.ai_scope
+        };
+        let label = format!("Summarize ({})", scope.label());
+        let prompt = match scope {
+            ContextScope::AllDocs => {
+                "Provide a structured summary of each open document, highlight key themes, and note any relationships or contrasts between them. Cite [Page N] where helpful."
+            }
+            ContextScope::CurrentPage => {
+                "Summarize the key points of this page clearly and concisely."
+            }
+            ContextScope::Selection => "Summarize this selected excerpt concisely.",
+            ContextScope::CurrentDoc => {
+                "Provide a clear, structured summary of this document with main takeaways and [Page N] citations."
+            }
+        };
+        self.send_ai_request(scope, label, prompt.into(), true, cx);
+    }
+
+    fn ai_explain_page(&mut self, cx: &mut Context<Self>) {
+        self.ai_panel_open = true;
+        let page_num = self.current_tab().page_index + 1;
+        let label = format!("Explain Page {page_num}");
+        let prompt = "Explain the content of this page in clear, plain language. Break down technical terms, formulas, or complex arguments step by step.";
+        self.send_ai_request(ContextScope::CurrentPage, label, prompt.into(), true, cx);
+    }
+
+    fn ai_explain_selection(&mut self, cx: &mut Context<Self>) {
+        self.ai_panel_open = true;
+        let prompt = "Explain this selected passage clearly in plain language, clarifying any technical concepts or implications.";
+        self.send_ai_request(
+            ContextScope::Selection,
+            "Explain Selection".into(),
+            prompt.into(),
+            true,
+            cx,
+        );
+    }
+
+    fn ai_submit_prompt(&mut self, cx: &mut Context<Self>) {
+        let q = self.ai_prompt_input.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        self.ai_prompt_input.clear();
+        let scope = self.ai_scope;
+        self.send_ai_request(scope, q.clone(), q, false, cx);
+    }
+
+    fn handle_ai_event(&mut self, event: AiEvent, cx: &mut Context<Self>) {
+        match event {
+            AiEvent::ModelLoading { label } => {
+                self.ai_model_status = AiModelStatus::Loading(label);
+                self.ai_error = None;
+                cx.notify();
+            }
+            AiEvent::ModelLoaded {
+                name,
+                backend,
+                context_len,
+                has_mtp,
+                load_secs,
+            } => {
+                self.ai_model_status = AiModelStatus::Loaded {
+                    name: name.clone(),
+                    backend,
+                    context_len,
+                    has_mtp,
+                };
+                self.ai_error = None;
+                self.status_toast = Some(format!("Loaded biv model {name} in {load_secs:.1}s"));
+                cx.notify();
+            }
+            AiEvent::ModelLoadFailed { error } => {
+                self.ai_model_status = AiModelStatus::Unloaded;
+                self.ai_error = Some(error);
+                cx.notify();
+            }
+            AiEvent::ModelUnloaded => {
+                self.ai_model_status = AiModelStatus::Unloaded;
+                self.ai_generating = false;
+                self.ai_chat_has_context = false;
+                self.ai_context_used = 0;
+                cx.notify();
+            }
+            AiEvent::PromptDone { turn_id } => {
+                if turn_id == self.ai_active_turn_id
+                    && let Some(msg) = self.ai_messages.last_mut()
+                {
+                    msg.status = "Generating…".into();
+                    cx.notify();
+                }
+            }
+            AiEvent::ThinkingDelta { turn_id, text } => {
+                if turn_id == self.ai_active_turn_id
+                    && let Some(msg) = self.ai_messages.last_mut()
+                {
+                    msg.thinking.push_str(&text);
+                    msg.status = "Thinking…".into();
+                    cx.notify();
+                }
+            }
+            AiEvent::ThinkingDone { turn_id } => {
+                if turn_id == self.ai_active_turn_id
+                    && let Some(msg) = self.ai_messages.last_mut()
+                {
+                    msg.status = "Answering…".into();
+                    cx.notify();
+                }
+            }
+            AiEvent::AnswerDelta { turn_id, text } => {
+                if turn_id == self.ai_active_turn_id
+                    && let Some(msg) = self.ai_messages.last_mut()
+                {
+                    msg.answer.push_str(&text);
+                    cx.notify();
+                }
+            }
+            AiEvent::TurnFinished {
+                turn_id,
+                stats_summary,
+                n_past,
+            } => {
+                if turn_id == self.ai_active_turn_id {
+                    self.ai_generating = false;
+                    self.ai_context_used = n_past;
+                    if let Some(msg) = self.ai_messages.last_mut() {
+                        msg.status = stats_summary;
+                    }
+                    cx.notify();
+                }
+            }
+            AiEvent::TurnFailed { turn_id, error } => {
+                if turn_id == self.ai_active_turn_id {
+                    self.ai_generating = false;
+                    self.ai_error = Some(error.clone());
+                    if let Some(msg) = self.ai_messages.last_mut()
+                        && msg.answer.is_empty()
+                    {
+                        msg.status = error;
+                    }
+                    cx.notify();
+                }
+            }
+        }
     }
 
     fn update_window_title(&self, window: &mut Window) {
@@ -700,6 +1168,11 @@ impl PdfViewerApp {
         } else {
             0.0
         };
+        let ai_w = if self.ai_panel_open && !self.presentation_mode {
+            AI_PANEL_WIDTH
+        } else {
+            0.0
+        };
         let chrome_h = if self.presentation_mode {
             0.0
         } else {
@@ -712,7 +1185,7 @@ impl PdfViewerApp {
                     0.0
                 }
         };
-        let w = (f32::from(vp.width) - sidebar_w - VIEWPORT_PADDING).max(64.0);
+        let w = (f32::from(vp.width) - sidebar_w - ai_w - VIEWPORT_PADDING).max(64.0);
         let h = (f32::from(vp.height) - chrome_h - VIEWPORT_PADDING).max(64.0);
         (w, h)
     }
@@ -1050,6 +1523,9 @@ impl PdfViewerApp {
         }
         self.show_recent_menu = false;
         self.show_export_menu = false;
+        self.ai_prompt_focused = false;
+        self.ai_model_input_focused = false;
+        self.ai_show_model_picker = false;
         window.focus(&self.focus_handle, cx);
 
         let Some((page_idx, ux, uy)) = self.hit_test_page_point(event.position) else {
@@ -1259,6 +1735,13 @@ impl PdfViewerApp {
                 cx.notify();
                 return;
             }
+            if self.ai_model_input_focused || self.ai_prompt_focused || self.ai_show_model_picker {
+                self.ai_model_input_focused = false;
+                self.ai_prompt_focused = false;
+                self.ai_show_model_picker = false;
+                cx.notify();
+                return;
+            }
             if self.find_bar_open {
                 self.find_bar_open = false;
                 cx.notify();
@@ -1394,6 +1877,67 @@ impl PdfViewerApp {
                     } else {
                         cx.notify();
                     }
+                }
+            }
+            ActiveInput::AiModelSpec => {
+                if key == "enter" {
+                    let spec = self.ai_model_spec.clone();
+                    self.load_ai_model(spec, cx);
+                    return;
+                }
+                if key == "backspace" {
+                    self.ai_model_spec.pop();
+                    cx.notify();
+                    return;
+                }
+                if (mods.platform || mods.control) && key == "v" {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.ai_model_spec
+                            .push_str(clip.trim_end_matches(['\r', '\n']));
+                        cx.notify();
+                    }
+                    return;
+                }
+                if !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && let Some(ch) = &event.keystroke.key_char
+                    && !ch.chars().any(char::is_control)
+                {
+                    self.ai_model_spec.push_str(ch);
+                    cx.notify();
+                }
+            }
+            ActiveInput::AiPrompt => {
+                if key == "enter" && !mods.shift {
+                    self.ai_submit_prompt(cx);
+                    return;
+                }
+                if key == "enter" && mods.shift {
+                    self.ai_prompt_input.push('\n');
+                    cx.notify();
+                    return;
+                }
+                if key == "backspace" {
+                    self.ai_prompt_input.pop();
+                    cx.notify();
+                    return;
+                }
+                if (mods.platform || mods.control) && key == "v" {
+                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        self.ai_prompt_input.push_str(&clip);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if !mods.control
+                    && !mods.platform
+                    && !mods.alt
+                    && let Some(ch) = &event.keystroke.key_char
+                    && !ch.chars().any(char::is_control)
+                {
+                    self.ai_prompt_input.push_str(ch);
+                    cx.notify();
                 }
             }
             ActiveInput::None => {}
@@ -1869,6 +2413,590 @@ impl PdfViewerApp {
                                 )
                             }
                         }
+                    }),
+            )
+    }
+
+    fn render_ai_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_doc = self.current_tab().doc.is_some();
+        let has_selection = self.current_tab().selected_text().is_some();
+        let open_docs_count = self.tabs.iter().filter(|t| t.doc.is_some()).count();
+        let is_loaded = matches!(self.ai_model_status, AiModelStatus::Loaded { .. });
+        let is_loading_model = matches!(self.ai_model_status, AiModelStatus::Loading(_));
+
+        let status_line = match &self.ai_model_status {
+            AiModelStatus::Unloaded => "No model loaded".to_string(),
+            AiModelStatus::Loading(label) => format!("Loading {label}…"),
+            AiModelStatus::Loaded {
+                name,
+                backend,
+                context_len,
+                has_mtp,
+                ..
+            } => {
+                let mtp = if *has_mtp { " · MTP" } else { "" };
+                format!(
+                    "{name} · {backend}{mtp} ({}/{} tok)",
+                    self.ai_context_used, context_len
+                )
+            }
+        };
+
+        let model_display = if self.ai_model_spec.is_empty() && !self.ai_model_input_focused {
+            "hf.co/owner/repo:quant or /path/to/model.gguf".to_string()
+        } else if self.ai_model_input_focused {
+            format!("{}|", self.ai_model_spec)
+        } else {
+            self.ai_model_spec.clone()
+        };
+
+        let prompt_display = if self.ai_prompt_input.is_empty() && !self.ai_prompt_focused {
+            if self.ai_chat_has_context {
+                "Ask a follow-up question…".to_string()
+            } else {
+                "Ask anything about the document(s)…".to_string()
+            }
+        } else if self.ai_prompt_focused {
+            format!("{}|", self.ai_prompt_input)
+        } else {
+            self.ai_prompt_input.clone()
+        };
+
+        let discovered = self.ai_discovered_models.clone();
+        let messages = self.ai_messages.clone();
+
+        div()
+            .id("ai-panel")
+            .w(px(AI_PANEL_WIDTH))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x19191e))
+            .border_l_1()
+            .border_color(rgb(0x33333c))
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(0x2c2c34))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().text_color(rgb(0xf4f4f5)).child("AI (biv)"))
+                            .child(
+                                div()
+                                    .w(px(8.0))
+                                    .h(px(8.0))
+                                    .rounded_full()
+                                    .bg(if is_loaded {
+                                        rgb(0x22c55e)
+                                    } else if is_loading_model {
+                                        rgb(0xf59e0b)
+                                    } else {
+                                        rgb(0x52525b)
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("ai-think", "Think")
+                                    .compact(true)
+                                    .active(self.ai_thinking)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_thinking = !this.ai_thinking;
+                                        this.persist_session();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(
+                                    "ai-backend",
+                                    if self.ai_use_cpu { "CPU" } else { "GPU" },
+                                )
+                                .compact(true)
+                                .active(!self.ai_use_cpu)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ai_use_cpu = !this.ai_use_cpu;
+                                    this.persist_session();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Button::new("ai-reset", "Clear")
+                                    .compact(true)
+                                    .disabled(self.ai_messages.is_empty() && !self.ai_generating)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_ai_chat(cx);
+                                    })),
+                            )
+                            .child(Button::new("ai-close", "×").compact(true).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_ai_panel(cx);
+                                }),
+                            )),
+                    ),
+            )
+            // Model Bar
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(0x2c2c34))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_loaded {
+                                rgb(0x86efac)
+                            } else {
+                                rgb(0x9ca3af)
+                            })
+                            .overflow_hidden()
+                            .child(status_line),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("ai-model-input")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0x121216))
+                                    .border_1()
+                                    .border_color(if self.ai_model_input_focused {
+                                        rgb(0x60a5fa)
+                                    } else {
+                                        rgb(0x32323c)
+                                    })
+                                    .text_xs()
+                                    .text_color(if self.ai_model_spec.is_empty() {
+                                        rgb(0x71717a)
+                                    } else {
+                                        rgb(0xe4e4e7)
+                                    })
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_model_input_focused = true;
+                                        this.ai_prompt_focused = false;
+                                        this.page_input = None;
+                                        cx.notify();
+                                    }))
+                                    .child(model_display),
+                            )
+                            .child(
+                                Button::new("ai-load", if is_loading_model { "…" } else { "Load" })
+                                    .compact(true)
+                                    .disabled(is_loading_model || self.ai_model_spec.trim().is_empty())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let spec = this.ai_model_spec.clone();
+                                        this.load_ai_model(spec, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-browse", "GGUF")
+                                    .compact(true)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.browse_ai_model(win, cx);
+                                    })),
+                            )
+                            .when(is_loaded, |d| {
+                                d.child(Button::new("ai-unload", "Eject").compact(true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.ai_worker.unload_model();
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    )
+                    .when(!discovered.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("ai-cache-toggle")
+                                        .text_xs()
+                                        .text_color(rgb(0x93c5fd))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ai_show_model_picker = !this.ai_show_model_picker;
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "{} Cached HF Models ({})",
+                                            if self.ai_show_model_picker { "▾" } else { "▸" },
+                                            discovered.len()
+                                        )),
+                                )
+                                .when(self.ai_show_model_picker, |box_div| {
+                                    box_div.child(
+                                        div()
+                                            .max_h(px(130.0))
+                                            .id("ai-cache-list")
+                                            .overflow_y_scroll()
+                                            .p_1()
+                                            .rounded_md()
+                                            .bg(rgb(0x131318))
+                                            .border_1()
+                                            .border_color(rgb(0x2c2c34))
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .children(discovered.into_iter().enumerate().map(
+                                                |(i, m)| {
+                                                    let path_str = m.path.display().to_string();
+                                                    div()
+                                                        .id(("hf-mod", i))
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded_sm()
+                                                        .text_xs()
+                                                        .text_color(rgb(0xd4d4d8))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(rgb(0x272732)))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.load_ai_model(
+                                                                    path_str.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(m.label)
+                                                },
+                                            )),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            // Context Scope + Quick Action Buttons
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(rgb(0x2c2c34))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(div().text_xs().text_color(rgb(0x888894)).child("Scope:"))
+                            .child(
+                                Button::new("scope-sel", "Selection")
+                                    .compact(true)
+                                    .disabled(!has_selection)
+                                    .active(self.ai_scope == ContextScope::Selection)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_scope = ContextScope::Selection;
+                                        this.ai_chat_has_context = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("scope-page", "Page")
+                                    .compact(true)
+                                    .disabled(!has_doc)
+                                    .active(self.ai_scope == ContextScope::CurrentPage)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_scope = ContextScope::CurrentPage;
+                                        this.ai_chat_has_context = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("scope-doc", "Document")
+                                    .compact(true)
+                                    .disabled(!has_doc)
+                                    .active(self.ai_scope == ContextScope::CurrentDoc)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_scope = ContextScope::CurrentDoc;
+                                        this.ai_chat_has_context = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(
+                                    "scope-all",
+                                    if open_docs_count > 1 {
+                                        format!("All ({open_docs_count})")
+                                    } else {
+                                        "All Docs".into()
+                                    },
+                                )
+                                .compact(true)
+                                .disabled(open_docs_count == 0)
+                                .active(self.ai_scope == ContextScope::AllDocs)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ai_scope = ContextScope::AllDocs;
+                                    this.ai_chat_has_context = false;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("ai-act-sum", "Summarize")
+                                    .compact(true)
+                                    .disabled(!has_doc || !is_loaded)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_summarize(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-act-exp", "Explain Page")
+                                    .compact(true)
+                                    .disabled(!has_doc || !is_loaded)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_explain_page(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ai-act-sel", "Explain Selection")
+                                    .compact(true)
+                                    .disabled(!has_selection || !is_loaded)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_explain_selection(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Optional AI Error Banner
+            .when_some(self.ai_error.clone(), |panel, err| {
+                panel.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .bg(rgb(0x7f1d1d))
+                        .text_xs()
+                        .text_color(rgb(0xfecaca))
+                        .child(err),
+                )
+            })
+            // Conversation Stream
+            .child(
+                div()
+                    .id("ai-messages-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(messages.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p_3()
+                                .rounded_md()
+                                .bg(rgb(0x1f1f26))
+                                .text_xs()
+                                .text_color(rgb(0x9ca3af))
+                                .child(
+                                    "Local inference powered by biv (Metal / CPU). Load a supported GGUF model (e.g. Qwen3.5, Qwen3.8, Qwen4, Flint, Inkling-2), then click Summarize, Explain Page, Explain Selection, or ask any question across your open PDF(s).",
+                                ),
+                        )
+                    })
+                    .children(messages.into_iter().enumerate().map(|(idx, msg)| {
+                        if msg.is_user {
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x1e3a5f))
+                                .text_xs()
+                                .text_color(rgb(0xeff6ff))
+                                .child(msg.label)
+                        } else {
+                            let has_thinking = !msg.thinking.is_empty();
+                            let answer_for_copy = msg.answer.clone();
+                            div()
+                                .p_2p5()
+                                .rounded_md()
+                                .bg(rgb(0x222229))
+                                .border_1()
+                                .border_color(rgb(0x32323c))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(rgb(0x9ca3af))
+                                        .child(msg.status)
+                                        .when(!msg.answer.is_empty(), |hdr| {
+                                            hdr.child(
+                                                div()
+                                                    .id(("ai-copy", idx))
+                                                    .px_1p5()
+                                                    .py_0p5()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .text_color(rgb(0x93c5fd))
+                                                    .hover(|s| s.bg(rgb(0x2e2e38)))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                ClipboardItem::new_string(
+                                                                    answer_for_copy.clone(),
+                                                                ),
+                                                            );
+                                                            this.status_toast =
+                                                                Some("Copied AI response".into());
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Copy"),
+                                            )
+                                        }),
+                                )
+                                .when(has_thinking, |body| {
+                                    body.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id(("ai-think-tog", idx))
+                                                    .text_xs()
+                                                    .text_color(rgb(0x71717a))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            if let Some(m) =
+                                                                this.ai_messages.get_mut(idx)
+                                                            {
+                                                                m.show_thinking =
+                                                                    !m.show_thinking;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(if msg.show_thinking {
+                                                        "▾ Reasoning"
+                                                    } else {
+                                                        "▸ Reasoning (click to expand)"
+                                                    }),
+                                            )
+                                            .when(msg.show_thinking, |tb| {
+                                                tb.child(
+                                                    div()
+                                                        .p_2()
+                                                        .rounded_sm()
+                                                        .bg(rgb(0x18181d))
+                                                        .text_xs()
+                                                        .text_color(rgb(0x888894))
+                                                        .child(msg.thinking),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .when(!msg.answer.is_empty(), |body| {
+                                    body.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(0xf4f4f5))
+                                            .child(msg.answer),
+                                    )
+                                })
+                        }
+                    })),
+            )
+            // Bottom Prompt Composer
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(rgb(0x2c2c34))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("ai-prompt-input")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h(px(32.0))
+                            .max_h(px(96.0))
+                            .px_2()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(rgb(0x121216))
+                            .border_1()
+                            .border_color(if self.ai_prompt_focused {
+                                rgb(0x60a5fa)
+                            } else {
+                                rgb(0x32323c)
+                            })
+                            .text_xs()
+                            .text_color(if self.ai_prompt_input.is_empty() {
+                                rgb(0x71717a)
+                            } else {
+                                rgb(0xf4f4f5)
+                            })
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ai_prompt_focused = true;
+                                this.ai_model_input_focused = false;
+                                this.page_input = None;
+                                cx.notify();
+                            }))
+                            .child(prompt_display),
+                    )
+                    .when(self.ai_generating, |row| {
+                        row.child(
+                            Button::new("ai-stop", "Stop")
+                                .compact(true)
+                                .active(true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ai_worker.stop_generation();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(!self.ai_generating, |row| {
+                        row.child(
+                            Button::new("ai-send", "Ask")
+                                .compact(true)
+                                .active(is_loaded && !self.ai_prompt_input.trim().is_empty())
+                                .disabled(!is_loaded || self.ai_prompt_input.trim().is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ai_submit_prompt(cx);
+                                })),
+                        )
                     }),
             )
     }
@@ -2435,6 +3563,12 @@ impl Render for PdfViewerApp {
             .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
             .on_action(cx.listener(|this, _: &CycleLayout, win, cx| this.cycle_layout(win, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleAiPanel, _, cx| this.toggle_ai_panel(cx)))
+            .on_action(cx.listener(|this, _: &AiSummarize, _, cx| this.ai_summarize(cx)))
+            .on_action(cx.listener(|this, _: &AiExplainPage, _, cx| this.ai_explain_page(cx)))
+            .on_action(cx.listener(|this, _: &AiExplainSelection, _, cx| {
+                this.ai_explain_selection(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSearch, _, cx| this.toggle_search(cx)))
             .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
                 if this.current_tab().doc.is_some() {
@@ -2787,6 +3921,14 @@ impl Render for PdfViewerApp {
                                         .on_click(cx.listener(|this, _, win, cx| {
                                             this.toggle_presentation(win, cx);
                                         })),
+                                )
+                                .child(
+                                    Button::new("ai-btn", "AI")
+                                        .compact(true)
+                                        .active(self.ai_panel_open)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_ai_panel(cx);
+                                        })),
                                 ),
                         ),
                 )
@@ -2912,7 +4054,10 @@ impl Render for PdfViewerApp {
                             .on_mouse_move(cx.listener(Self::handle_mouse_move))
                             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
                             .child(viewport_content),
-                    ),
+                    )
+                    .when(self.ai_panel_open && !self.presentation_mode, |body| {
+                        body.child(self.render_ai_panel(cx))
+                    }),
             )
             // Status Bar
             .when(!self.presentation_mode, |root| {
@@ -3181,6 +4326,10 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new(k_prev_tab, PrevTab, None),
         KeyBinding::new(k_find, ToggleSearch, None),
         KeyBinding::new(k_sidebar, ToggleSidebar, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-a", ToggleAiPanel, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-a", ToggleAiPanel, None),
         KeyBinding::new(k_present, TogglePresentation, None),
         KeyBinding::new(k_export, ExportPng, None),
         KeyBinding::new(k_back, NavBack, Some("PdfViewer")),
@@ -3213,6 +4362,7 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("t", CycleTheme, Some("PdfViewer")),
         KeyBinding::new("l", CycleLayout, Some("PdfViewer")),
         KeyBinding::new("b", ToggleSidebar, Some("PdfViewer")),
+        KeyBinding::new("a", ToggleAiPanel, Some("PdfViewer")),
         KeyBinding::new("i", ToggleInfo, Some("PdfViewer")),
         KeyBinding::new("m", ToggleRenderMode, Some("PdfViewer")),
     ]);
@@ -3252,23 +4402,249 @@ fn init_logger() {
     }
 }
 
+fn register_menus(cx: &mut App) {
+    cx.set_menus(vec![
+        Menu::new("gpui-hayro").items([
+            MenuItem::action("Document Info", ToggleInfo),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit gpui-hayro", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("Open…", OpenFile),
+            MenuItem::action("New Tab", NewTab),
+            MenuItem::action("Close Tab", CloseTab),
+            MenuItem::separator(),
+            MenuItem::action("Export Page as PNG…", ExportPng),
+            MenuItem::action("Export Page as SVG…", ExportSvg),
+            MenuItem::separator(),
+            MenuItem::action("Document Info", ToggleInfo),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Copy Selection", CopySelection, OsAction::Copy),
+            MenuItem::action("Copy Full Page Text", CopyPageText),
+            MenuItem::separator(),
+            MenuItem::action("Find…", ToggleSearch),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle AI Assistant", ToggleAiPanel),
+            MenuItem::separator(),
+            MenuItem::action("Zoom In", ZoomIn),
+            MenuItem::action("Zoom Out", ZoomOut),
+            MenuItem::action("Actual Size", ZoomReset),
+            MenuItem::action("Fit Page", ZoomFitPage),
+            MenuItem::action("Fit Width", ZoomFitWidth),
+            MenuItem::separator(),
+            MenuItem::action("Cycle Layout (Single / Scroll / 2-Page)", CycleLayout),
+            MenuItem::action("Cycle Theme (Light / Sepia / Dark)", CycleTheme),
+            MenuItem::action("Rotate Clockwise", RotateCw),
+            MenuItem::action("Rotate Counter-Clockwise", RotateCcw),
+            MenuItem::action("Toggle Auto-Reload", ToggleAutoReload),
+            MenuItem::action("Toggle Raster / SVG", ToggleRenderMode),
+            MenuItem::separator(),
+            MenuItem::action("Presentation Mode", TogglePresentation),
+        ]),
+        Menu::new("Go").items([
+            MenuItem::action("Previous Page", PrevPage),
+            MenuItem::action("Next Page", NextPage),
+            MenuItem::action("First Page", FirstPage),
+            MenuItem::action("Last Page", LastPage),
+            MenuItem::separator(),
+            MenuItem::action("Back", NavBack),
+            MenuItem::action("Forward", NavForward),
+        ]),
+        Menu::new("AI").items([
+            MenuItem::action("Toggle AI Assistant (biv)", ToggleAiPanel),
+            MenuItem::separator(),
+            MenuItem::action("Summarize Document", AiSummarize),
+            MenuItem::action("Explain Current Page", AiExplainPage),
+            MenuItem::action("Explain Selection", AiExplainSelection),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Next Tab", NextTab),
+            MenuItem::action("Previous Tab", PrevTab),
+        ]),
+    ]);
+}
+
+#[derive(Clone)]
+struct OpenUrlChannel {
+    state: Arc<Mutex<OpenUrlState>>,
+}
+
+struct OpenUrlState {
+    queue: VecDeque<PathBuf>,
+    waker: Option<Waker>,
+}
+
+#[derive(Clone)]
+struct OpenUrlReceiver {
+    state: Arc<Mutex<OpenUrlState>>,
+}
+
+impl OpenUrlChannel {
+    fn new() -> (Self, OpenUrlReceiver) {
+        let state = Arc::new(Mutex::new(OpenUrlState {
+            queue: VecDeque::new(),
+            waker: None,
+        }));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            OpenUrlReceiver { state },
+        )
+    }
+
+    fn push(&self, path: PathBuf) {
+        let waker = {
+            let mut st = self.state.lock().unwrap();
+            st.queue.push_back(path);
+            st.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl OpenUrlReceiver {
+    fn recv(&self) -> OpenUrlRecvFuture<'_> {
+        OpenUrlRecvFuture { receiver: self }
+    }
+}
+
+struct OpenUrlRecvFuture<'a> {
+    receiver: &'a OpenUrlReceiver,
+}
+
+impl Future for OpenUrlRecvFuture<'_> {
+    type Output = Option<PathBuf>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut st = self.receiver.state.lock().unwrap();
+        if let Some(path) = st.queue.pop_front() {
+            Poll::Ready(Some(path))
+        } else {
+            st.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+/// Decodes a `file://` URL (including percent-encoded UTF-8 paths) or plain file path from macOS
+/// Finder / Dock `application:openURLs:` events.
+fn decode_file_url(url: &str) -> Option<PathBuf> {
+    let raw = if let Some(rest) = url.strip_prefix("file://localhost/") {
+        format!("/{rest}")
+    } else if let Some(rest) = url.strip_prefix("file://") {
+        rest.to_string()
+    } else {
+        url.to_string()
+    };
+    let mut bytes = Vec::with_capacity(raw.len());
+    let raw_bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%'
+            && i + 2 < raw_bytes.len()
+            && let (Some(hi), Some(lo)) =
+                (hex_nibble(raw_bytes[i + 1]), hex_nibble(raw_bytes[i + 2]))
+        {
+            bytes.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        bytes.push(raw_bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(decoded))
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn open_main_window(cli_files: Vec<PathBuf>, open_url_rx: OpenUrlReceiver, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1160.), px(900.0)), cx);
+    cx.open_window(
+        WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                title: Some(SharedString::from("gpui-hayro")),
+                ..Default::default()
+            }),
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        },
+        move |window, cx| cx.new(|cx| PdfViewerApp::new(cli_files, open_url_rx, window, cx)),
+    )
+    .detach_and_log_err(cx);
+}
+
+fn create_application() -> Application {
+    #[cfg(target_os = "macos")]
+    {
+        Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        Application::with_platform(gpui_platform_linux::current_platform(false))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Application::with_platform(Rc::new(
+            gpui_platform_windows::WindowsPlatform::new(false)
+                .expect("failed to initialize Windows platform"),
+        ))
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     init_logger();
-    let cli_files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // Filter out macOS LaunchServices `-psn_*` process serial number arguments.
+    let cli_files: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter(|arg| !arg.to_string_lossy().starts_with("-psn_"))
+        .map(PathBuf::from)
+        .collect();
 
-    application().run(move |cx: &mut App| {
+    let (open_url_tx, open_url_rx) = OpenUrlChannel::new();
+    let app = create_application();
+
+    let open_tx_for_urls = open_url_tx.clone();
+    app.on_open_urls(move |urls| {
+        for url in urls {
+            if let Some(path) = decode_file_url(&url) {
+                open_tx_for_urls.push(path);
+            }
+        }
+    });
+
+    let reopen_rx = open_url_rx.clone();
+    app.on_reopen(move |cx| {
+        if cx.windows().is_empty() {
+            open_main_window(Vec::new(), reopen_rx.clone(), cx);
+        }
+        cx.activate(true);
+    });
+
+    app.run(move |cx: &mut App| {
         register_keybindings(cx);
+        register_menus(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-
-        let bounds = Bounds::centered(None, size(px(1100.), px(900.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| PdfViewerApp::new(cli_files, window, cx)),
-        )
-        .detach_and_log_err(cx);
+        open_main_window(cli_files, open_url_rx, cx);
         cx.activate(true);
     });
     Ok(())
@@ -3309,6 +4685,22 @@ mod tests {
         assert!(is_pdf_path(Path::new("REPORT.PDF")));
         assert!(!is_pdf_path(Path::new("notes.txt")));
         assert!(!is_pdf_path(Path::new("no_extension")));
+    }
+
+    #[test]
+    fn decodes_macos_file_urls_with_percent_encoding() {
+        assert_eq!(
+            decode_file_url("file:///Users/tab/My%20Docs/paper%20%231.pdf"),
+            Some(PathBuf::from("/Users/tab/My Docs/paper #1.pdf"))
+        );
+        assert_eq!(
+            decode_file_url("file://localhost/tmp/test.pdf"),
+            Some(PathBuf::from("/tmp/test.pdf"))
+        );
+        assert_eq!(
+            decode_file_url("/tmp/plain.pdf"),
+            Some(PathBuf::from("/tmp/plain.pdf"))
+        );
     }
 
     #[test]
