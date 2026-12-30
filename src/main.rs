@@ -16,8 +16,8 @@ use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
 use ai_worker::{
-    AiEvent, AiWorker, ContextScope, DEFAULT_CONTEXT_TOKENS, DiscoveredModel, DocContextSource,
-    build_document_prompt, discover_cached_models,
+    AiEvent, AiTaskKind, AiWorker, ContextScope, DiscoveredModel, DocContextSource, TurnRequest,
+    build_scope_sections, discover_cached_models, format_k_tokens,
 };
 use button::Button;
 use gpui::{
@@ -102,7 +102,7 @@ enum AiModelStatus {
     Loaded {
         name: String,
         backend: String,
-        context_len: usize,
+        max_context: usize,
         has_mtp: bool,
     },
 }
@@ -160,6 +160,7 @@ struct PdfViewerApp {
     ai_active_turn_id: u64,
     ai_chat_has_context: bool,
     ai_context_used: usize,
+    ai_session_context: usize,
     ai_error: Option<String>,
 }
 
@@ -270,6 +271,7 @@ impl PdfViewerApp {
             ai_active_turn_id: 0,
             ai_chat_has_context: false,
             ai_context_used: 0,
+            ai_session_context: 0,
             ai_error: None,
         };
 
@@ -841,9 +843,9 @@ impl PdfViewerApp {
         self.ai_generating = false;
         self.ai_chat_has_context = false;
         self.ai_context_used = 0;
+        self.ai_session_context = 0;
         self.persist_session();
-        self.ai_worker
-            .load_model(trimmed, self.ai_use_cpu, DEFAULT_CONTEXT_TOKENS);
+        self.ai_worker.load_model(trimmed, self.ai_use_cpu);
         cx.notify();
     }
 
@@ -871,6 +873,7 @@ impl PdfViewerApp {
         self.ai_generating = false;
         self.ai_chat_has_context = false;
         self.ai_context_used = 0;
+        self.ai_session_context = 0;
         self.ai_error = None;
         cx.notify();
     }
@@ -887,6 +890,7 @@ impl PdfViewerApp {
                 file_name: doc.file_name(),
                 current_page: tab.page_index,
                 pages,
+                outline: doc.outline.clone(),
                 selection: tab.selected_text(),
             })
         };
@@ -898,13 +902,14 @@ impl PdfViewerApp {
     fn send_ai_request(
         &mut self,
         scope: ContextScope,
+        task_kind: AiTaskKind,
         display_label: String,
         question: String,
         force_new_context: bool,
         cx: &mut Context<Self>,
     ) {
-        let context_len = match &self.ai_model_status {
-            AiModelStatus::Loaded { context_len, .. } => *context_len,
+        match &self.ai_model_status {
+            AiModelStatus::Loaded { .. } => {}
             AiModelStatus::Loading(_) => {
                 self.ai_error = Some("Model is still loading…".into());
                 cx.notify();
@@ -920,7 +925,7 @@ impl PdfViewerApp {
                 cx.notify();
                 return;
             }
-        };
+        }
 
         if self.ai_generating {
             self.ai_worker.stop_generation();
@@ -936,16 +941,10 @@ impl PdfViewerApp {
         }
 
         let needs_context = force_new_context || !self.ai_chat_has_context;
-        let (system_prompt, user_prompt, truncated_note) = if needs_context {
+        let sections = if needs_context {
             let (active_doc, all_docs) = self.collect_doc_sources();
-            match build_document_prompt(
-                scope,
-                &question,
-                active_doc.as_ref(),
-                &all_docs,
-                context_len,
-            ) {
-                Ok(built) => (built.system_prompt, built.user_prompt, built.truncated),
+            match build_scope_sections(scope, active_doc.as_ref(), &all_docs) {
+                Ok(secs) => Some(secs),
                 Err(err) => {
                     self.ai_error = Some(err);
                     cx.notify();
@@ -953,12 +952,13 @@ impl PdfViewerApp {
                 }
             }
         } else {
-            (String::new(), question, false)
+            None
         };
 
         if force_new_context {
             self.ai_messages.clear();
             self.ai_context_used = 0;
+            self.ai_session_context = 0;
         }
 
         let turn_id = self.ai_next_turn_id;
@@ -970,11 +970,7 @@ impl PdfViewerApp {
 
         self.ai_messages.push(AiMessage {
             is_user: true,
-            label: if truncated_note {
-                format!("{display_label} (context truncated)")
-            } else {
-                display_label
-            },
+            label: display_label,
             thinking: String::new(),
             answer: String::new(),
             status: String::new(),
@@ -985,17 +981,17 @@ impl PdfViewerApp {
             label: "biv".into(),
             thinking: String::new(),
             answer: String::new(),
-            status: "Prefilling prompt…".into(),
+            status: "Preparing context…".into(),
             show_thinking: false,
         });
 
-        self.ai_worker.send_turn(
+        self.ai_worker.run_turn(TurnRequest {
             turn_id,
-            system_prompt,
-            user_prompt,
-            self.ai_thinking,
-            needs_context,
-        );
+            task_kind,
+            question,
+            sections,
+            thinking: self.ai_thinking,
+        });
         cx.notify();
     }
 
@@ -1021,7 +1017,7 @@ impl PdfViewerApp {
                 "Provide a clear, structured summary of this document with main takeaways and [Page N] citations."
             }
         };
-        self.send_ai_request(scope, label, prompt.into(), true, cx);
+        self.send_ai_request(scope, AiTaskKind::Summarize, label, prompt.into(), true, cx);
     }
 
     fn ai_explain_page(&mut self, cx: &mut Context<Self>) {
@@ -1029,7 +1025,14 @@ impl PdfViewerApp {
         let page_num = self.current_tab().page_index + 1;
         let label = format!("Explain Page {page_num}");
         let prompt = "Explain the content of this page in clear, plain language. Break down technical terms, formulas, or complex arguments step by step.";
-        self.send_ai_request(ContextScope::CurrentPage, label, prompt.into(), true, cx);
+        self.send_ai_request(
+            ContextScope::CurrentPage,
+            AiTaskKind::ExplainOrAsk,
+            label,
+            prompt.into(),
+            true,
+            cx,
+        );
     }
 
     fn ai_explain_selection(&mut self, cx: &mut Context<Self>) {
@@ -1037,6 +1040,7 @@ impl PdfViewerApp {
         let prompt = "Explain this selected passage clearly in plain language, clarifying any technical concepts or implications.";
         self.send_ai_request(
             ContextScope::Selection,
+            AiTaskKind::ExplainOrAsk,
             "Explain Selection".into(),
             prompt.into(),
             true,
@@ -1051,7 +1055,12 @@ impl PdfViewerApp {
         }
         self.ai_prompt_input.clear();
         let scope = self.ai_scope;
-        self.send_ai_request(scope, q.clone(), q, false, cx);
+        let kind = if q.to_ascii_lowercase().contains("summar") {
+            AiTaskKind::Summarize
+        } else {
+            AiTaskKind::ExplainOrAsk
+        };
+        self.send_ai_request(scope, kind, q.clone(), q, false, cx);
     }
 
     fn handle_ai_event(&mut self, event: AiEvent, cx: &mut Context<Self>) {
@@ -1064,18 +1073,21 @@ impl PdfViewerApp {
             AiEvent::ModelLoaded {
                 name,
                 backend,
-                context_len,
+                max_context,
                 has_mtp,
                 load_secs,
             } => {
                 self.ai_model_status = AiModelStatus::Loaded {
                     name: name.clone(),
                     backend,
-                    context_len,
+                    max_context,
                     has_mtp,
                 };
                 self.ai_error = None;
-                self.status_toast = Some(format!("Loaded biv model {name} in {load_secs:.1}s"));
+                self.status_toast = Some(format!(
+                    "Loaded {name} in {load_secs:.1}s (adaptive max {} ctx)",
+                    format_k_tokens(max_context)
+                ));
                 cx.notify();
             }
             AiEvent::ModelLoadFailed { error } => {
@@ -1088,7 +1100,16 @@ impl PdfViewerApp {
                 self.ai_generating = false;
                 self.ai_chat_has_context = false;
                 self.ai_context_used = 0;
+                self.ai_session_context = 0;
                 cx.notify();
+            }
+            AiEvent::Progress { turn_id, status } => {
+                if turn_id == self.ai_active_turn_id
+                    && let Some(msg) = self.ai_messages.last_mut()
+                {
+                    msg.status = status;
+                    cx.notify();
+                }
             }
             AiEvent::PromptDone { turn_id } => {
                 if turn_id == self.ai_active_turn_id
@@ -1127,10 +1148,12 @@ impl PdfViewerApp {
                 turn_id,
                 stats_summary,
                 n_past,
+                session_context,
             } => {
                 if turn_id == self.ai_active_turn_id {
                     self.ai_generating = false;
                     self.ai_context_used = n_past;
+                    self.ai_session_context = session_context;
                     if let Some(msg) = self.ai_messages.last_mut() {
                         msg.status = stats_summary;
                     }
@@ -2443,15 +2466,23 @@ impl PdfViewerApp {
             AiModelStatus::Loaded {
                 name,
                 backend,
-                context_len,
+                max_context,
                 has_mtp,
-                ..
             } => {
                 let mtp = if *has_mtp { " · MTP" } else { "" };
-                format!(
-                    "{name} · {backend}{mtp} ({}/{} tok)",
-                    self.ai_context_used, context_len
-                )
+                if self.ai_session_context > 0 {
+                    format!(
+                        "{name} · {backend}{mtp} ({}/{} · max {})",
+                        self.ai_context_used,
+                        format_k_tokens(self.ai_session_context),
+                        format_k_tokens(*max_context)
+                    )
+                } else {
+                    format!(
+                        "{name} · {backend}{mtp} (adaptive up to {} ctx)",
+                        format_k_tokens(*max_context)
+                    )
+                }
             }
         };
 

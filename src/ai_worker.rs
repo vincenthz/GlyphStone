@@ -17,8 +17,15 @@ use biv::sampler::{Sampler, SamplerConfig};
 use biv::tokenizer::Tokenizer;
 use memmap2::Mmap;
 
-pub const DEFAULT_CONTEXT_TOKENS: usize = 16384;
+use crate::pdf_meta::OutlineItem;
+
+/// Upper ceiling for auto-sized contexts even on very large memory machines so KV allocation
+/// stays responsive while still covering long papers and books in one pass when possible.
+pub const MAX_AUTO_CONTEXT_TOKENS: usize = 131_072;
+const MIN_CONTEXT_TOKENS: usize = 4096;
 const DEFAULT_MAX_GEN_TOKENS: usize = 4096;
+const MAP_CHUNK_GEN_TOKENS: usize = 1024;
+const FOLLOWUP_HEADROOM_TOKENS: usize = 2048;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ContextScope {
@@ -40,6 +47,12 @@ impl ContextScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiTaskKind {
+    Summarize,
+    ExplainOrAsk,
+}
+
 #[derive(Clone, Debug)]
 pub struct DiscoveredModel {
     pub label: String,
@@ -51,33 +64,166 @@ pub struct DocContextSource {
     pub file_name: String,
     pub current_page: usize,
     pub pages: Vec<Option<String>>,
+    pub outline: Vec<OutlineItem>,
     pub selection: Option<String>,
 }
 
-pub struct BuiltPrompt {
-    pub system_prompt: String,
-    pub user_prompt: String,
-    pub truncated: bool,
+/// A logical section of a document (a TOC chapter/section or a page range) used as the unit of
+/// chapter-aware chunking when content exceeds a single model context window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocSection {
+    pub label: String,
+    pub text: String,
 }
 
-pub fn build_document_prompt(
+/// A chunk packed from one or more `DocSection`s that fits within the token budget of a single
+/// map pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentChunk {
+    pub label: String,
+    pub text: String,
+    pub token_count: usize,
+}
+
+const SYSTEM_PROMPT_DIRECT: &str = "You are a concise, accurate PDF reading assistant embedded in gpui-hayro. \
+Answer strictly from the provided PDF document excerpt(s) when summarizing or explaining them. \
+Cite page numbers like [Page N] when referencing specific passages. \
+If the provided text does not contain enough information, say so clearly.";
+
+const SYSTEM_PROMPT_MAP_SUMMARIZE: &str = "You are a precise PDF summarizer performing stage 1 of a hierarchical summary. \
+Summarize the provided chapter/section clearly and densely, preserving key arguments, facts, definitions, numbers, and [Page N] citations. \
+Use concise bullet points. Do not include filler.";
+
+const SYSTEM_PROMPT_MAP_QA: &str = "You are a precise research assistant reading one section of a larger PDF document(s) to help answer a user's question. \
+Extract ONLY facts, explanations, definitions, and relevant details from this section that help answer the question, with [Page N] citations. \
+If this section contains nothing relevant to the question, reply with exactly: NO_RELEVANT_CONTENT";
+
+const SYSTEM_PROMPT_REDUCE: &str = "You are a concise, accurate PDF reading assistant embedded in gpui-hayro. \
+You are given structured notes/summaries extracted from chapters or sections of one or more PDF documents. \
+Synthesize them into a clear, cohesive final answer to the user's request, preserving [Page N] citations and noting document/chapter names when helpful.";
+
+/// Extracts chapter-aware sections from one document using its PDF `/Outlines` TOC when available,
+/// falling back to page-grouped sections otherwise.
+pub fn extract_doc_sections(doc: &DocContextSource) -> Vec<DocSection> {
+    let total_pages = doc.pages.len();
+    if total_pages == 0 {
+        return Vec::new();
+    }
+
+    // Collect top-level (or flattened 2-level if top-level has only 1 wrapper root) chapters
+    // with valid page starts.
+    let mut chapters = collect_chapter_starts(&doc.outline, total_pages);
+    if chapters.len() == 1 && !doc.outline.is_empty() && !doc.outline[0].children.is_empty() {
+        let sub = collect_chapter_starts(&doc.outline[0].children, total_pages);
+        if sub.len() > 1 {
+            chapters = sub;
+        }
+    }
+
+    // Sort by starting page and deduplicate entries pointing to the exact same starting page.
+    chapters.sort_by_key(|(start, _)| *start);
+    let mut deduped: Vec<(usize, String)> = Vec::new();
+    for (start, title) in chapters {
+        if let Some((last_start, last_title)) = deduped.last_mut()
+            && *last_start == start
+        {
+            if last_title.is_empty() {
+                *last_title = title;
+            }
+            continue;
+        }
+        deduped.push((start, title));
+    }
+
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    if deduped.is_empty() {
+        // No usable outline: create one section per page so packing can group pages evenly.
+        for idx in 0..total_pages {
+            ranges.push((idx, idx + 1, format!("Page {}", idx + 1)));
+        }
+    } else {
+        if deduped[0].0 > 0 {
+            ranges.push((0, deduped[0].0, "Front Matter".into()));
+        }
+        for i in 0..deduped.len() {
+            let start = deduped[i].0;
+            let end = deduped.get(i + 1).map_or(total_pages, |(next, _)| *next);
+            if start < end {
+                ranges.push((start, end, deduped[i].1.clone()));
+            }
+        }
+    }
+
+    let mut sections = Vec::new();
+    for (start, end, title) in ranges {
+        let mut body = String::new();
+        for idx in start..end {
+            if let Some(text) = doc
+                .pages
+                .get(idx)
+                .and_then(|p| p.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                body.push_str(&format!("\n[Page {}]\n{}\n", idx + 1, text));
+            }
+        }
+        if body.trim().is_empty() {
+            continue;
+        }
+        let page_span = if start + 1 == end {
+            format!("Page {}", start + 1)
+        } else {
+            format!("Pages {}–{}", start + 1, end)
+        };
+        let label = if title == page_span {
+            format!("{} ({page_span})", doc.file_name)
+        } else {
+            format!("{} — {title} ({page_span})", doc.file_name)
+        };
+        sections.push(DocSection {
+            label: label.clone(),
+            text: format!("=== {label} ===\n{}", body.trim()),
+        });
+    }
+
+    sections
+}
+
+fn collect_chapter_starts(outline: &[OutlineItem], total_pages: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for item in outline {
+        if let Some(p) = item.page_index
+            && p < total_pages
+        {
+            out.push((p, item.title.clone()));
+        } else if let Some(first_child_p) = first_descendant_page(item, total_pages) {
+            out.push((first_child_p, item.title.clone()));
+        }
+    }
+    out
+}
+
+fn first_descendant_page(item: &OutlineItem, total_pages: usize) -> Option<usize> {
+    if let Some(p) = item.page_index
+        && p < total_pages
+    {
+        return Some(p);
+    }
+    for child in &item.children {
+        if let Some(p) = first_descendant_page(child, total_pages) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Builds sections for the requested `ContextScope`.
+pub fn build_scope_sections(
     scope: ContextScope,
-    question: &str,
     active_doc: Option<&DocContextSource>,
     all_docs: &[DocContextSource],
-    context_tokens: usize,
-) -> Result<BuiltPrompt, String> {
-    // Leave generous headroom for system prompt, user question, follow-up turns, and answer.
-    let usable_tokens = context_tokens
-        .saturating_sub(DEFAULT_MAX_GEN_TOKENS)
-        .saturating_sub(1024)
-        .max(2048);
-    // Conservative ~3 chars per token estimate for mixed prose/code/PDF text.
-    let max_chars = usable_tokens * 3;
-
-    let mut context_body = String::new();
-    let mut truncated = false;
-
+) -> Result<Vec<DocSection>, String> {
     match scope {
         ContextScope::Selection => {
             let doc = active_doc.ok_or_else(|| "Open a PDF first.".to_string())?;
@@ -87,12 +233,15 @@ pub fn build_document_prompt(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "Select some text on the page first.".to_string())?;
-            context_body.push_str(&format!(
-                "=== Document: {} (Page {}, selected excerpt) ===\n",
+            let label = format!(
+                "{} (Page {}, selection)",
                 doc.file_name,
                 doc.current_page + 1
-            ));
-            append_bounded(&mut context_body, sel, max_chars, &mut truncated);
+            );
+            Ok(vec![DocSection {
+                label: label.clone(),
+                text: format!("=== {label} ===\n{sel}"),
+            }])
         }
         ContextScope::CurrentPage => {
             let doc = active_doc.ok_or_else(|| "Open a PDF first.".to_string())?;
@@ -108,156 +257,288 @@ pub fn build_document_prompt(
                         doc.current_page + 1
                     )
                 })?;
-            context_body.push_str(&format!(
-                "=== Document: {} — [Page {}] ===\n",
-                doc.file_name,
-                doc.current_page + 1
-            ));
-            append_bounded(&mut context_body, page_text, max_chars, &mut truncated);
+            let label = format!("{} (Page {})", doc.file_name, doc.current_page + 1);
+            Ok(vec![DocSection {
+                label: label.clone(),
+                text: format!(
+                    "=== {label} ===\n[Page {}]\n{page_text}",
+                    doc.current_page + 1
+                ),
+            }])
         }
         ContextScope::CurrentDoc => {
             let doc = active_doc.ok_or_else(|| "Open a PDF first.".to_string())?;
-            let added = append_doc_pages(&mut context_body, doc, max_chars, &mut truncated);
-            if added == 0 {
+            let sections = extract_doc_sections(doc);
+            if sections.is_empty() {
                 return Err(
                     "No extracted text available for this PDF yet (still indexing or scanned image-only PDF)."
                         .into(),
                 );
             }
+            Ok(sections)
         }
         ContextScope::AllDocs => {
             if all_docs.is_empty() {
                 return Err("Open at least one PDF first.".into());
             }
-            let per_doc_budget = (max_chars / all_docs.len().max(1)).max(1500);
-            let mut total_added = 0;
+            let mut all_sections = Vec::new();
             for doc in all_docs {
-                let remaining = max_chars.saturating_sub(context_body.len());
-                if remaining < 256 {
-                    truncated = true;
-                    break;
-                }
-                let budget = per_doc_budget.min(remaining);
-                total_added += append_doc_pages(&mut context_body, doc, budget, &mut truncated);
+                all_sections.extend(extract_doc_sections(doc));
             }
-            if total_added == 0 {
+            if all_sections.is_empty() {
                 return Err(
                     "No extracted text available in any open PDF yet (still indexing or image-only PDF)."
                         .into(),
                 );
             }
+            Ok(all_sections)
         }
     }
-
-    let system_prompt =
-        "You are a concise, accurate PDF reading assistant embedded in gpui-hayro. \
-Answer strictly from the provided PDF document excerpt(s) when summarizing or explaining them. \
-Cite page numbers like [Page N] when referencing specific passages. \
-If the provided text does not contain enough information, say so clearly."
-            .to_string();
-
-    let trunc_note = if truncated {
-        "\n[Note: document text was truncated to fit the model context window.]\n"
-    } else {
-        ""
-    };
-    let user_prompt = format!("{context_body}{trunc_note}\n---\n{question}");
-
-    Ok(BuiltPrompt {
-        system_prompt,
-        user_prompt,
-        truncated,
-    })
 }
 
-fn append_doc_pages(
-    out: &mut String,
-    doc: &DocContextSource,
-    budget_chars: usize,
-    truncated: &mut bool,
-) -> usize {
-    let start_len = out.len();
-    out.push_str(&format!(
-        "=== Document: {} ({} pages) ===\n",
-        doc.file_name,
-        doc.pages.len()
-    ));
+/// Packs `sections` into chunks where each chunk's token count (measured by `count_tokens`)
+/// stays within `chunk_token_budget`. Oversized individual chapters/sections are split cleanly
+/// along page or paragraph boundaries so no content is silently lost.
+pub fn pack_sections_into_chunks<F>(
+    sections: &[DocSection],
+    chunk_token_budget: usize,
+    mut count_tokens: F,
+) -> Vec<ContentChunk>
+where
+    F: FnMut(&str) -> usize,
+{
+    let budget = chunk_token_budget.max(512);
+    let mut expanded: Vec<(String, String, usize)> = Vec::new();
 
-    // Order pages starting from page 0, unless the document won't fit—in that case include
-    // the current page and nearby pages first so explanations stay relevant.
-    let total_text_len: usize = doc
-        .pages
-        .iter()
-        .filter_map(|p| p.as_deref())
-        .map(str::len)
-        .sum();
-    let order: Vec<usize> = if total_text_len <= budget_chars {
-        (0..doc.pages.len()).collect()
-    } else {
-        let mut ord = Vec::with_capacity(doc.pages.len());
-        if doc.current_page < doc.pages.len() {
-            ord.push(doc.current_page);
-        }
-        let mut delta = 1;
-        while ord.len() < doc.pages.len() {
-            if doc.current_page + delta < doc.pages.len() {
-                ord.push(doc.current_page + delta);
-            }
-            if let Some(prev) = doc.current_page.checked_sub(delta) {
-                ord.push(prev);
-            }
-            delta += 1;
-        }
-        ord
-    };
-
-    let mut included: Vec<(usize, &str)> = Vec::new();
-    let mut used = out.len() - start_len;
-    for idx in order {
-        let Some(text) = doc
-            .pages
-            .get(idx)
-            .and_then(|p| p.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let header_len = 16;
-        if used + header_len >= budget_chars {
-            *truncated = true;
-            break;
-        }
-        let avail = budget_chars - used - header_len;
-        if text.len() <= avail {
-            included.push((idx, text));
-            used += header_len + text.len();
+    for sec in sections {
+        let toks = count_tokens(&sec.text);
+        if toks <= budget {
+            expanded.push((sec.label.clone(), sec.text.clone(), toks));
         } else {
-            let cut = floor_char_boundary(text, avail);
-            if cut > 0 {
-                included.push((idx, &text[..cut]));
+            // Split oversized chapter/section by page blocks ("\n[Page ") or paragraphs.
+            let pieces = split_oversized_text(&sec.text, budget, &mut count_tokens);
+            let total_parts = pieces.len();
+            for (idx, (piece, piece_toks)) in pieces.into_iter().enumerate() {
+                let part_label = format!("{} [part {}/{}]", sec.label, idx + 1, total_parts);
+                expanded.push((part_label, piece, piece_toks));
             }
-            *truncated = true;
-            break;
         }
     }
 
-    // Re-sort included pages in natural reading order.
-    included.sort_by_key(|(idx, _)| *idx);
-    for (idx, text) in &included {
-        out.push_str(&format!("\n[Page {}]\n{}\n", idx + 1, text));
+    let mut chunks: Vec<ContentChunk> = Vec::new();
+    let mut cur_labels: Vec<String> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_tokens = 0usize;
+
+    for (label, text, toks) in expanded {
+        if !cur_text.is_empty() && cur_tokens + toks + 4 > budget {
+            chunks.push(ContentChunk {
+                label: summarize_chunk_labels(&cur_labels),
+                text: std::mem::take(&mut cur_text),
+                token_count: cur_tokens,
+            });
+            cur_labels.clear();
+            cur_tokens = 0;
+        }
+        if !cur_text.is_empty() {
+            cur_text.push_str("\n\n");
+        }
+        cur_text.push_str(&text);
+        cur_labels.push(label);
+        cur_tokens += toks;
     }
-    included.len()
+
+    if !cur_text.is_empty() {
+        chunks.push(ContentChunk {
+            label: summarize_chunk_labels(&cur_labels),
+            text: cur_text,
+            token_count: cur_tokens,
+        });
+    }
+
+    chunks
 }
 
-fn append_bounded(out: &mut String, text: &str, max_chars: usize, truncated: &mut bool) {
-    let remaining = max_chars.saturating_sub(out.len());
-    if text.len() <= remaining {
-        out.push_str(text);
+fn summarize_chunk_labels(labels: &[String]) -> String {
+    match labels {
+        [] => "Section".into(),
+        [only] => only.clone(),
+        [first, .., last] => format!("{first} … {last} ({} sections)", labels.len()),
+    }
+}
+
+fn split_oversized_text<F>(text: &str, budget: usize, count_tokens: &mut F) -> Vec<(String, usize)>
+where
+    F: FnMut(&str) -> usize,
+{
+    // First try splitting on page markers, then paragraphs, then lines, then character slices.
+    let units: Vec<&str> = if text.contains("\n[Page ") {
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for (pos, _) in text.match_indices("\n[Page ") {
+            if pos > start {
+                parts.push(&text[start..pos]);
+            }
+            start = pos + 1; // keep "[Page " at start of next unit
+        }
+        if start < text.len() {
+            parts.push(&text[start..]);
+        }
+        parts
+    } else if text.contains("\n\n") {
+        text.split("\n\n").collect()
     } else {
-        let cut = floor_char_boundary(text, remaining);
-        out.push_str(&text[..cut]);
-        *truncated = true;
+        text.lines().collect()
+    };
+
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut cur_toks = 0usize;
+
+    for unit in units {
+        let unit_toks = count_tokens(unit);
+        if unit_toks > budget {
+            if !cur.is_empty() {
+                out.push((std::mem::take(&mut cur), cur_toks));
+                cur_toks = 0;
+            }
+            // Hard-split a single giant page/paragraph into char-safe pieces.
+            let n_slices = unit_toks.div_ceil(budget).max(2);
+            let approx_bytes = (unit.len() / n_slices).max(256);
+            let mut offset = 0;
+            while offset < unit.len() {
+                let mut end = floor_char_boundary(unit, offset + approx_bytes);
+                if end <= offset {
+                    end = unit.len();
+                }
+                // Try to snap backward to a whitespace boundary for clean splits.
+                if end < unit.len()
+                    && let Some(ws) = unit[offset..end].rfind(char::is_whitespace)
+                    && ws > approx_bytes / 2
+                {
+                    end = offset + ws;
+                }
+                let slice = unit[offset..end].trim();
+                if !slice.is_empty() {
+                    let t = count_tokens(slice);
+                    out.push((slice.to_string(), t));
+                }
+                offset = end;
+                while offset < unit.len() && unit[offset..].starts_with(char::is_whitespace) {
+                    offset += unit[offset..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            continue;
+        }
+
+        if !cur.is_empty() && cur_toks + unit_toks + 2 > budget {
+            out.push((std::mem::take(&mut cur), cur_toks));
+            cur_toks = 0;
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(unit);
+        cur_toks += unit_toks;
+    }
+
+    if !cur.is_empty() {
+        out.push((cur, cur_toks));
+    }
+    out
+}
+
+/// Computes the maximum safe context length for this machine & loaded model by checking actual
+/// GPU working set (or host RAM on CPU) against `biv`'s `Chat::session_memory` peak estimate.
+fn compute_max_safe_context(engine: &dyn Engine, model_ctx_limit: usize) -> usize {
+    let model_cap = model_ctx_limit.clamp(MIN_CONTEXT_TOKENS, MAX_AUTO_CONTEXT_TOKENS);
+    let model_bytes = engine.model_memory().total();
+
+    let total_budget_bytes: usize = if let Some(device) = engine.device_memory() {
+        // Use up to 85% of Metal's recommendedMaxWorkingSetSize so macOS & GPUI stay smooth.
+        (device.working_set as u128 * 85 / 100) as usize
+    } else if let Some(ram) = host_ram_bytes() {
+        // On CPU, keep model + KV within 70% of physical RAM.
+        (ram as u128 * 70 / 100) as usize
+    } else {
+        // Conservative fallback if memory size cannot be queried.
+        return model_cap.min(32_768);
+    };
+
+    let available_for_session = total_budget_bytes.saturating_sub(model_bytes);
+    if available_for_session == 0 {
+        return MIN_CONTEXT_TOKENS.min(model_cap);
+    }
+
+    // Binary search for the largest multiple of 2048 tokens whose peak session memory fits.
+    let mut lo = MIN_CONTEXT_TOKENS.min(model_cap);
+    let mut hi = model_cap;
+    let mut best = lo;
+
+    while lo <= hi {
+        let mid = ((lo + hi) / 2) & !1023;
+        let probe_ctx = mid.max(MIN_CONTEXT_TOKENS).min(model_cap);
+        let opts = ChatOptions {
+            context: probe_ctx,
+            max_tokens: DEFAULT_MAX_GEN_TOKENS,
+            ..ChatOptions::default()
+        };
+        let peak = Chat::session_memory(engine, &opts).peak();
+        if peak <= available_for_session {
+            best = probe_ctx;
+            if probe_ctx >= model_cap {
+                break;
+            }
+            lo = probe_ctx + 2048;
+        } else {
+            if probe_ctx <= MIN_CONTEXT_TOKENS {
+                break;
+            }
+            hi = probe_ctx.saturating_sub(2048);
+        }
+    }
+
+    best
+}
+
+/// Chooses the session context size tailored to the actual content tokens needed right now,
+/// rounded up to clean power-of-two/step buckets and capped by `max_safe_context`.
+pub fn choose_session_context(needed_tokens: usize, max_safe_context: usize) -> usize {
+    let cap = max_safe_context.max(MIN_CONTEXT_TOKENS);
+    let target = needed_tokens.max(MIN_CONTEXT_TOKENS);
+    if target >= cap {
+        return cap;
+    }
+    // Round up to 4K increments below 32K, 8K increments above 32K to avoid tiny reallocations
+    // while keeping KV cache memory proportional to document size.
+    let step = if target <= 32_768 { 4096 } else { 8192 };
+    target.div_ceil(step).saturating_mul(step).min(cap)
+}
+
+fn host_ram_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let s = std::str::from_utf8(&out.stdout).ok()?.trim();
+        s.parse::<usize>().ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: usize = rest.split_whitespace().next()?.parse().ok()?;
+                return Some(kb.saturating_mul(1024));
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
     }
 }
 
@@ -515,7 +796,7 @@ pub enum AiEvent {
     ModelLoaded {
         name: String,
         backend: String,
-        context_len: usize,
+        max_context: usize,
         has_mtp: bool,
         load_secs: f32,
     },
@@ -523,6 +804,10 @@ pub enum AiEvent {
         error: String,
     },
     ModelUnloaded,
+    Progress {
+        turn_id: u64,
+        status: String,
+    },
     PromptDone {
         turn_id: u64,
     },
@@ -541,6 +826,7 @@ pub enum AiEvent {
         turn_id: u64,
         stats_summary: String,
         n_past: usize,
+        session_context: usize,
     },
     TurnFailed {
         turn_id: u64,
@@ -548,20 +834,21 @@ pub enum AiEvent {
     },
 }
 
+pub struct TurnRequest {
+    pub turn_id: u64,
+    pub task_kind: AiTaskKind,
+    pub question: String,
+    /// When `Some`, starts a fresh document-grounded session (single-pass or hierarchical chunked
+    /// map-reduce depending on real token count vs hardware budget). When `None`, sends a follow-up
+    /// message directly into the warm `biv::chat::Chat` session.
+    pub sections: Option<Vec<DocSection>>,
+    pub thinking: bool,
+}
+
 enum AiCommand {
-    LoadModel {
-        spec: String,
-        use_cpu: bool,
-        context: usize,
-    },
+    LoadModel { spec: String, use_cpu: bool },
     UnloadModel,
-    SendTurn {
-        turn_id: u64,
-        system_prompt: String,
-        user_prompt: String,
-        thinking: bool,
-        reset_chat: bool,
-    },
+    RunTurn(TurnRequest),
     ResetChat,
     Shutdown,
 }
@@ -673,16 +960,12 @@ impl AiWorker {
         )
     }
 
-    pub fn load_model(&self, spec: String, use_cpu: bool, context: usize) {
+    pub fn load_model(&self, spec: String, use_cpu: bool) {
         self.stop_flag.store(true, Ordering::Relaxed);
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock().unwrap();
         q.clear();
-        q.push_back(AiCommand::LoadModel {
-            spec,
-            use_cpu,
-            context,
-        });
+        q.push_back(AiCommand::LoadModel { spec, use_cpu });
         cvar.notify_one();
     }
 
@@ -695,24 +978,11 @@ impl AiWorker {
         cvar.notify_one();
     }
 
-    pub fn send_turn(
-        &self,
-        turn_id: u64,
-        system_prompt: String,
-        user_prompt: String,
-        thinking: bool,
-        reset_chat: bool,
-    ) {
+    pub fn run_turn(&self, req: TurnRequest) {
         self.stop_flag.store(false, Ordering::Relaxed);
         let (lock, cvar) = &*self.queue;
         let mut q = lock.lock().unwrap();
-        q.push_back(AiCommand::SendTurn {
-            turn_id,
-            system_prompt,
-            user_prompt,
-            thinking,
-            reset_chat,
-        });
+        q.push_back(AiCommand::RunTurn(req));
         cvar.notify_one();
     }
 
@@ -786,27 +1056,23 @@ fn ai_worker_loop(
 ) {
     let (lock, cvar) = &*queue;
 
-    let mut pending_load: Option<(String, bool, usize)> = None;
+    let mut pending_load: Option<(String, bool)> = None;
 
     loop {
-        let (spec, use_cpu, requested_ctx) = if let Some(load) = pending_load.take() {
+        let (spec, use_cpu) = if let Some(load) = pending_load.take() {
             load
         } else {
             let mut q = lock.lock().unwrap();
             loop {
                 match q.pop_front() {
                     Some(AiCommand::Shutdown) => return,
-                    Some(AiCommand::LoadModel {
-                        spec,
-                        use_cpu,
-                        context,
-                    }) => break (spec, use_cpu, context),
+                    Some(AiCommand::LoadModel { spec, use_cpu }) => break (spec, use_cpu),
                     Some(AiCommand::UnloadModel) => {
                         tx.send(AiEvent::ModelUnloaded);
                     }
-                    Some(AiCommand::SendTurn { turn_id, .. }) => {
+                    Some(AiCommand::RunTurn(req)) => {
                         tx.send(AiEvent::TurnFailed {
-                            turn_id,
+                            turn_id: req.turn_id,
                             error: "No model loaded. Select a GGUF model first.".into(),
                         });
                     }
@@ -863,7 +1129,7 @@ fn ai_worker_loop(
             }
         };
 
-        let context_len = requested_ctx.min(model.cfg.context_length);
+        let max_safe_context = compute_max_safe_context(engine.as_ref(), model.cfg.context_length);
         let name = gguf.metadata.general.name.clone().unwrap_or_else(|| {
             path.file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
@@ -875,10 +1141,16 @@ fn ai_worker_loop(
             None => engine.description().to_string(),
         };
 
+        log::info!(
+            "Loaded {name} ({backend}); model max ctx={}, adaptive machine max ctx={}",
+            model.cfg.context_length,
+            max_safe_context
+        );
+
         tx.send(AiEvent::ModelLoaded {
             name,
             backend,
-            context_len,
+            max_context: max_safe_context,
             has_mtp,
             load_secs: t0.elapsed().as_secs_f32(),
         });
@@ -916,12 +1188,8 @@ fn ai_worker_loop(
                     tx.send(AiEvent::ModelUnloaded);
                     break;
                 }
-                AiCommand::LoadModel {
-                    spec,
-                    use_cpu,
-                    context,
-                } => {
-                    pending_load = Some((spec, use_cpu, context));
+                AiCommand::LoadModel { spec, use_cpu } => {
+                    pending_load = Some((spec, use_cpu));
                     break;
                 }
                 AiCommand::ResetChat => {
@@ -929,107 +1197,490 @@ fn ai_worker_loop(
                         let _ = c.reset();
                     }
                 }
-                AiCommand::SendTurn {
-                    turn_id,
-                    system_prompt,
-                    user_prompt,
-                    thinking,
-                    reset_chat,
-                } => {
+                AiCommand::RunTurn(req) => {
                     stop_flag.store(false, Ordering::Relaxed);
-
-                    let needs_new_chat = reset_chat
-                        || chat.is_none()
-                        || chat.as_ref().is_some_and(|c| c.opts.thinking != thinking);
-
-                    if needs_new_chat {
-                        let opts = ChatOptions {
-                            system: Some(system_prompt),
-                            thinking,
-                            max_tokens: DEFAULT_MAX_GEN_TOKENS,
-                            context: context_len,
-                            ..ChatOptions::default()
-                        };
-                        match Chat::new(engine.as_ref(), &tok, opts) {
-                            Ok(new_chat) => chat = Some(new_chat),
-                            Err(e) => {
-                                tx.send(AiEvent::TurnFailed {
-                                    turn_id,
-                                    error: format!("Failed to initialize chat: {e}"),
-                                });
-                                continue;
-                            }
-                        }
-                    }
-
-                    let Some(active_chat) = chat.as_mut() else {
-                        continue;
-                    };
-
-                    let turn_start = Instant::now();
-                    let mut gen_start: Option<Instant> = None;
-                    let result = active_chat.send(
-                        &user_prompt,
+                    handle_turn(
+                        req,
+                        engine.as_ref(),
+                        &tok,
+                        max_safe_context,
                         &mut sampler,
-                        |ev| match ev {
-                            Event::PromptDone => {
-                                gen_start = Some(Instant::now());
-                                tx.send(AiEvent::PromptDone { turn_id });
-                            }
-                            Event::Thinking(chunk) => {
-                                tx.send(AiEvent::ThinkingDelta {
-                                    turn_id,
-                                    text: chunk.to_string(),
-                                });
-                            }
-                            Event::ThinkingDone => {
-                                tx.send(AiEvent::ThinkingDone { turn_id });
-                            }
-                            Event::Answer(chunk) => {
-                                tx.send(AiEvent::AnswerDelta {
-                                    turn_id,
-                                    text: chunk.to_string(),
-                                });
-                            }
-                            Event::ToolCall(_) => {}
-                        },
-                        || stop_flag.load(Ordering::Relaxed),
+                        &mut chat,
+                        &stop_flag,
+                        &tx,
                     );
-
-                    match result {
-                        Ok(stats) => {
-                            let gen_secs = gen_start
-                                .map(|t| t.elapsed().as_secs_f32())
-                                .unwrap_or_else(|| turn_start.elapsed().as_secs_f32())
-                                .max(0.001);
-                            let tok_per_sec = stats.gen_tokens as f32 / gen_secs;
-                            let summary = if stop_flag.load(Ordering::Relaxed) {
-                                format!(
-                                    "Stopped · {} tok ({:.1} tok/s)",
-                                    stats.gen_tokens, tok_per_sec
-                                )
-                            } else {
-                                format!(
-                                    "{} prompt + {} gen tok · {:.1} tok/s",
-                                    stats.prompt_tokens, stats.gen_tokens, tok_per_sec
-                                )
-                            };
-                            tx.send(AiEvent::TurnFinished {
-                                turn_id,
-                                stats_summary: summary,
-                                n_past: active_chat.n_past(),
-                            });
-                        }
-                        Err(e) => {
-                            tx.send(AiEvent::TurnFailed {
-                                turn_id,
-                                error: format!("Inference failed: {e}"),
-                            });
-                        }
-                    }
                 }
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_turn<'m>(
+    req: TurnRequest,
+    engine: &'m dyn Engine,
+    tok: &'m Tokenizer,
+    max_safe_context: usize,
+    sampler: &mut Sampler,
+    chat: &mut Option<Chat<'m>>,
+    stop_flag: &AtomicBool,
+    tx: &AsyncSender<AiEvent>,
+) {
+    let turn_id = req.turn_id;
+
+    // Follow-up turn on an already-warm chat session.
+    let Some(sections) = req.sections else {
+        if let Some(active_chat) = chat.as_mut() {
+            let q_toks = tok.encode(&req.question).len();
+            if active_chat.n_past() + q_toks + 512 >= active_chat.opts.context {
+                tx.send(AiEvent::TurnFailed {
+                    turn_id,
+                    error: "Conversation reached the session context limit. Click Clear or re-run Summarize/Ask to start a fresh session.".into(),
+                });
+                return;
+            }
+            active_chat.opts.thinking = req.thinking;
+            stream_final_turn(
+                turn_id,
+                &req.question,
+                None,
+                active_chat,
+                sampler,
+                stop_flag,
+                tx,
+            );
+            return;
+        }
+        tx.send(AiEvent::TurnFailed {
+            turn_id,
+            error: "No active conversation context; click Clear and ask again.".into(),
+        });
+        return;
+    };
+
+    // Measure real token size of the document sections + question using the model's tokenizer.
+    tx.send(AiEvent::Progress {
+        turn_id,
+        status: "Counting document tokens…".into(),
+    });
+    let question_tokens = tok.encode(&req.question).len();
+    let max_gen = DEFAULT_MAX_GEN_TOKENS.min(max_safe_context / 3).max(512);
+    let single_pass_budget = max_safe_context
+        .saturating_sub(max_gen)
+        .saturating_sub(question_tokens)
+        .saturating_sub(512)
+        .max(1024);
+
+    let mut total_doc_tokens = 0usize;
+    let mut combined_doc = String::new();
+    for sec in &sections {
+        total_doc_tokens += tok.encode(&sec.text).len() + 2;
+        if !combined_doc.is_empty() {
+            combined_doc.push_str("\n\n");
+        }
+        combined_doc.push_str(&sec.text);
+    }
+
+    // Fast path: everything fits comfortably in one pass -> size KV cache adaptively to content!
+    if total_doc_tokens <= single_pass_budget {
+        let needed = total_doc_tokens + question_tokens + max_gen + FOLLOWUP_HEADROOM_TOKENS;
+        let session_ctx = choose_session_context(needed, max_safe_context);
+        tx.send(AiEvent::Progress {
+            turn_id,
+            status: format!(
+                "Prefilling {} tok (ctx {})…",
+                total_doc_tokens + question_tokens,
+                format_k_tokens(session_ctx)
+            ),
+        });
+
+        let opts = ChatOptions {
+            system: Some(SYSTEM_PROMPT_DIRECT.into()),
+            thinking: req.thinking,
+            max_tokens: max_gen,
+            context: session_ctx,
+            ..ChatOptions::default()
+        };
+        match Chat::new(engine, tok, opts) {
+            Ok(new_chat) => *chat = Some(new_chat),
+            Err(e) => {
+                tx.send(AiEvent::TurnFailed {
+                    turn_id,
+                    error: format!(
+                        "Failed to allocate {} context: {e}",
+                        format_k_tokens(session_ctx)
+                    ),
+                });
+                return;
+            }
+        }
+
+        let user_prompt = format!("{combined_doc}\n\n---\n{}", req.question);
+        if let Some(active_chat) = chat.as_mut() {
+            stream_final_turn(
+                turn_id,
+                &user_prompt,
+                None,
+                active_chat,
+                sampler,
+                stop_flag,
+                tx,
+            );
+        }
+        return;
+    }
+
+    // Hierarchical chapter/chunk map-reduce path when content exceeds `single_pass_budget`!
+    // Drop any previous Chat first so its KV cache memory is freed before map passes run.
+    *chat = None;
+
+    let map_gen = MAP_CHUNK_GEN_TOKENS.min(max_safe_context / 4).max(256);
+    let map_budget = max_safe_context
+        .saturating_sub(map_gen)
+        .saturating_sub(question_tokens)
+        .saturating_sub(640)
+        .max(1024);
+
+    let initial_chunks = pack_sections_into_chunks(&sections, map_budget, |s| tok.encode(s).len());
+    let total_initial_chunks = initial_chunks.len();
+
+    let mut stage_notes: Vec<DocSection> = Vec::new();
+    for (idx, chunk) in initial_chunks.iter().enumerate() {
+        if stop_flag.load(Ordering::Relaxed) {
+            tx.send(AiEvent::TurnFailed {
+                turn_id,
+                error: "Stopped during chunk analysis.".into(),
+            });
+            return;
+        }
+        tx.send(AiEvent::Progress {
+            turn_id,
+            status: format!(
+                "Stage 1 · chunk {}/{} ({} tok): {}",
+                idx + 1,
+                total_initial_chunks,
+                chunk.token_count,
+                truncate_label(&chunk.label, 38)
+            ),
+        });
+
+        let chunk_ctx = choose_session_context(
+            chunk.token_count + question_tokens + map_gen + 512,
+            max_safe_context,
+        );
+        let map_system = match req.task_kind {
+            AiTaskKind::Summarize => SYSTEM_PROMPT_MAP_SUMMARIZE,
+            AiTaskKind::ExplainOrAsk => SYSTEM_PROMPT_MAP_QA,
+        };
+        let map_prompt = match req.task_kind {
+            AiTaskKind::Summarize => format!(
+                "{}\n\n---\nTask: Summarize this section thoroughly for a final document summary.\nOriginal request: {}",
+                chunk.text, req.question
+            ),
+            AiTaskKind::ExplainOrAsk => format!(
+                "{}\n\n---\nUser question: {}\nExtract all relevant information, explanations, and [Page N] citations from this section.",
+                chunk.text, req.question
+            ),
+        };
+
+        let summary_text = match run_silent_map_pass(
+            engine,
+            tok,
+            chunk_ctx,
+            map_gen,
+            map_system,
+            &map_prompt,
+            sampler,
+            stop_flag,
+        ) {
+            Ok(s) => s,
+            Err(error) => {
+                tx.send(AiEvent::TurnFailed { turn_id, error });
+                return;
+            }
+        };
+
+        let trimmed = summary_text.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("NO_RELEVANT_CONTENT") {
+            stage_notes.push(DocSection {
+                label: chunk.label.clone(),
+                text: format!("### {}\n{}", chunk.label, trimmed),
+            });
+        }
+    }
+
+    if stage_notes.is_empty() {
+        tx.send(AiEvent::AnswerDelta {
+            turn_id,
+            text: "None of the document sections contained relevant information for this question."
+                .into(),
+        });
+        tx.send(AiEvent::TurnFinished {
+            turn_id,
+            stats_summary: format!(
+                "Scanned {total_initial_chunks} chunks ({total_doc_tokens} doc tok)"
+            ),
+            n_past: 0,
+            session_context: max_safe_context,
+        });
+        return;
+    }
+
+    // Recursive reduce if the combined chapter summaries STILL exceed `single_pass_budget`!
+    let mut reduce_round = 1usize;
+    while reduce_round <= 3 {
+        let notes_tokens: usize = stage_notes
+            .iter()
+            .map(|s| tok.encode(&s.text).len() + 2)
+            .sum();
+        if notes_tokens <= single_pass_budget {
+            break;
+        }
+        reduce_round += 1;
+        let grouped = pack_sections_into_chunks(&stage_notes, map_budget, |s| tok.encode(s).len());
+        if grouped.len() <= 1 {
+            break;
+        }
+        let mut next_notes = Vec::with_capacity(grouped.len());
+        for (idx, grp) in grouped.iter().enumerate() {
+            if stop_flag.load(Ordering::Relaxed) {
+                tx.send(AiEvent::TurnFailed {
+                    turn_id,
+                    error: "Stopped during summary reduction.".into(),
+                });
+                return;
+            }
+            tx.send(AiEvent::Progress {
+                turn_id,
+                status: format!(
+                    "Stage {reduce_round} · merging summaries {}/{}…",
+                    idx + 1,
+                    grouped.len()
+                ),
+            });
+            let grp_ctx = choose_session_context(
+                grp.token_count + question_tokens + map_gen + 512,
+                max_safe_context,
+            );
+            let merge_prompt = format!(
+                "{}\n\n---\nCombine these section summaries into a denser consolidated summary preserving key points and [Page N] citations.\nOriginal request: {}",
+                grp.text, req.question
+            );
+            let merged = match run_silent_map_pass(
+                engine,
+                tok,
+                grp_ctx,
+                map_gen,
+                SYSTEM_PROMPT_MAP_SUMMARIZE,
+                &merge_prompt,
+                sampler,
+                stop_flag,
+            ) {
+                Ok(s) => s,
+                Err(error) => {
+                    tx.send(AiEvent::TurnFailed { turn_id, error });
+                    return;
+                }
+            };
+            if !merged.trim().is_empty() {
+                next_notes.push(DocSection {
+                    label: grp.label.clone(),
+                    text: format!("### {}\n{}", grp.label, merged.trim()),
+                });
+            }
+        }
+        if next_notes.is_empty() {
+            break;
+        }
+        stage_notes = next_notes;
+    }
+
+    // Final synthesis pass — streamed live into the UI and kept warm for follow-up questions!
+    let mut final_context = String::new();
+    for note in &stage_notes {
+        if !final_context.is_empty() {
+            final_context.push_str("\n\n");
+        }
+        final_context.push_str(&note.text);
+    }
+    let final_notes_tokens = tok.encode(&final_context).len();
+    let final_ctx = choose_session_context(
+        final_notes_tokens + question_tokens + max_gen + FOLLOWUP_HEADROOM_TOKENS,
+        max_safe_context,
+    );
+
+    tx.send(AiEvent::Progress {
+        turn_id,
+        status: format!(
+            "Synthesizing final answer from {} section summaries ({} ctx)…",
+            stage_notes.len(),
+            format_k_tokens(final_ctx)
+        ),
+    });
+
+    let opts = ChatOptions {
+        system: Some(SYSTEM_PROMPT_REDUCE.into()),
+        thinking: req.thinking,
+        max_tokens: max_gen,
+        context: final_ctx,
+        ..ChatOptions::default()
+    };
+    match Chat::new(engine, tok, opts) {
+        Ok(new_chat) => *chat = Some(new_chat),
+        Err(e) => {
+            tx.send(AiEvent::TurnFailed {
+                turn_id,
+                error: format!("Failed to initialize synthesis chat: {e}"),
+            });
+            return;
+        }
+    }
+
+    let final_user_prompt = format!("{final_context}\n\n---\n{}", req.question);
+    let prefix_note = format!("Chunked {total_initial_chunks} parts ({total_doc_tokens} doc tok)");
+    if let Some(active_chat) = chat.as_mut() {
+        stream_final_turn(
+            turn_id,
+            &final_user_prompt,
+            Some(&prefix_note),
+            active_chat,
+            sampler,
+            stop_flag,
+            tx,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_silent_map_pass(
+    engine: &dyn Engine,
+    tok: &Tokenizer,
+    context_len: usize,
+    max_tokens: usize,
+    system_prompt: &str,
+    user_prompt: &str,
+    sampler: &mut Sampler,
+    stop_flag: &AtomicBool,
+) -> Result<String, String> {
+    // Disable verbose thinking during intermediate map passes so chunk summarization stays brisk.
+    let opts = ChatOptions {
+        system: Some(system_prompt.into()),
+        thinking: false,
+        max_tokens,
+        context: context_len,
+        ..ChatOptions::default()
+    };
+    let mut map_chat =
+        Chat::new(engine, tok, opts).map_err(|e| format!("Failed to create chunk session: {e}"))?;
+    let mut answer = String::new();
+    map_chat
+        .send(
+            user_prompt,
+            sampler,
+            |ev| {
+                if let Event::Answer(chunk) = ev {
+                    answer.push_str(chunk);
+                }
+            },
+            || stop_flag.load(Ordering::Relaxed),
+        )
+        .map_err(|e| format!("Chunk inference failed: {e}"))?;
+    Ok(answer)
+}
+
+fn stream_final_turn(
+    turn_id: u64,
+    user_prompt: &str,
+    stats_prefix: Option<&str>,
+    active_chat: &mut Chat<'_>,
+    sampler: &mut Sampler,
+    stop_flag: &AtomicBool,
+    tx: &AsyncSender<AiEvent>,
+) {
+    let turn_start = Instant::now();
+    let mut gen_start: Option<Instant> = None;
+    let session_context = active_chat.opts.context;
+
+    let result = active_chat.send(
+        user_prompt,
+        sampler,
+        |ev| match ev {
+            Event::PromptDone => {
+                gen_start = Some(Instant::now());
+                tx.send(AiEvent::PromptDone { turn_id });
+            }
+            Event::Thinking(chunk) => {
+                tx.send(AiEvent::ThinkingDelta {
+                    turn_id,
+                    text: chunk.to_string(),
+                });
+            }
+            Event::ThinkingDone => {
+                tx.send(AiEvent::ThinkingDone { turn_id });
+            }
+            Event::Answer(chunk) => {
+                tx.send(AiEvent::AnswerDelta {
+                    turn_id,
+                    text: chunk.to_string(),
+                });
+            }
+            Event::ToolCall(_) => {}
+        },
+        || stop_flag.load(Ordering::Relaxed),
+    );
+
+    match result {
+        Ok(stats) => {
+            let gen_secs = gen_start
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or_else(|| turn_start.elapsed().as_secs_f32())
+                .max(0.001);
+            let tok_per_sec = stats.gen_tokens as f32 / gen_secs;
+            let core = if stop_flag.load(Ordering::Relaxed) {
+                format!(
+                    "Stopped · {} tok ({:.1} tok/s)",
+                    stats.gen_tokens, tok_per_sec
+                )
+            } else {
+                format!(
+                    "{} prompt + {} gen tok · {:.1} tok/s",
+                    stats.prompt_tokens, stats.gen_tokens, tok_per_sec
+                )
+            };
+            let summary = match stats_prefix {
+                Some(prefix) => format!("{prefix} · {core}"),
+                None => core,
+            };
+            tx.send(AiEvent::TurnFinished {
+                turn_id,
+                stats_summary: summary,
+                n_past: active_chat.n_past(),
+                session_context,
+            });
+        }
+        Err(e) => {
+            tx.send(AiEvent::TurnFailed {
+                turn_id,
+                error: format!("Inference failed: {e}"),
+            });
+        }
+    }
+}
+
+pub fn format_k_tokens(tokens: usize) -> String {
+    if tokens >= 1024 {
+        format!("{}K", tokens / 1024)
+    } else {
+        format!("{tokens}")
+    }
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
     }
 }
 
@@ -1038,47 +1689,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_single_and_multi_doc_prompts() {
-        let doc1 = DocContextSource {
-            file_name: "paper.pdf".into(),
+    fn adaptive_session_context_scales_with_content_and_caps_at_machine_limit() {
+        // Small document -> lean 8K session
+        assert_eq!(choose_session_context(6_000, 65_536), 8_192);
+        // Medium document -> 24K session
+        assert_eq!(choose_session_context(22_000, 65_536), 24_576);
+        // Large document -> 48K session (8K buckets above 32K)
+        assert_eq!(choose_session_context(42_000, 131_072), 49_152);
+        // Exceeds machine limit -> capped cleanly
+        assert_eq!(choose_session_context(100_000, 32_768), 32_768);
+    }
+
+    #[test]
+    fn extracts_chapter_sections_from_outline_and_packs_chunks() {
+        let doc = DocContextSource {
+            file_name: "book.pdf".into(),
             current_page: 0,
             pages: vec![
-                Some("Introduction to neural PDF engines.".into()),
-                Some("Experimental benchmarks on Apple Silicon.".into()),
+                Some("Preface text here.".into()),
+                Some("Chapter 1 page 2 content.".into()),
+                Some("Chapter 1 page 3 content.".into()),
+                Some("Chapter 2 page 4 content.".into()),
             ],
-            selection: Some("neural PDF engines".into()),
-        };
-        let doc2 = DocContextSource {
-            file_name: "notes.pdf".into(),
-            current_page: 0,
-            pages: vec![Some("Comparison with baseline viewer.".into())],
+            outline: vec![
+                OutlineItem {
+                    title: "Chapter 1".into(),
+                    page_index: Some(1),
+                    children: Vec::new(),
+                },
+                OutlineItem {
+                    title: "Chapter 2".into(),
+                    page_index: Some(3),
+                    children: Vec::new(),
+                },
+            ],
             selection: None,
         };
 
-        let sel = build_document_prompt(
-            ContextScope::Selection,
-            "Explain this.",
-            Some(&doc1),
-            &[doc1.clone(), doc2.clone()],
-            8192,
-        )
-        .unwrap();
-        assert!(sel.user_prompt.contains("neural PDF engines"));
-        assert!(!sel.truncated);
+        let sections = extract_doc_sections(&doc);
+        assert_eq!(sections.len(), 3);
+        assert!(sections[0].label.contains("Front Matter"));
+        assert!(sections[1].label.contains("Chapter 1"));
+        assert!(sections[1].text.contains("[Page 2]"));
+        assert!(sections[1].text.contains("[Page 3]"));
+        assert!(sections[2].label.contains("Chapter 2"));
 
-        let docs = vec![doc1.clone(), doc2];
-        let all = build_document_prompt(
-            ContextScope::AllDocs,
-            "Compare both documents.",
-            Some(&doc1),
-            &docs,
-            8192,
-        )
-        .unwrap();
-        assert!(all.user_prompt.contains("Document: paper.pdf"));
-        assert!(all.user_prompt.contains("Document: notes.pdf"));
-        assert!(all.user_prompt.contains("[Page 1]"));
-        assert!(all.user_prompt.contains("[Page 2]"));
+        // With a tight token budget (simulated at 1 token per char), sections split into multiple chunks.
+        let chunks = pack_sections_into_chunks(&sections, 600, |s| s.len());
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|c| c.token_count <= 600));
+    }
+
+    #[test]
+    fn splits_oversized_single_chapter_along_page_boundaries() {
+        let big_page = "word ".repeat(300); // ~1500 chars
+        let doc = DocContextSource {
+            file_name: "huge.pdf".into(),
+            current_page: 0,
+            pages: vec![Some(big_page.clone()), Some(big_page)],
+            outline: vec![OutlineItem {
+                title: "Giant Chapter".into(),
+                page_index: Some(0),
+                children: Vec::new(),
+            }],
+            selection: None,
+        };
+        let sections = extract_doc_sections(&doc);
+        assert_eq!(sections.len(), 1);
+
+        // Budget smaller than whole chapter forces clean multi-part splitting.
+        let chunks = pack_sections_into_chunks(&sections, 600, |s| s.len());
+        assert!(chunks.len() >= 4);
+        assert!(chunks.iter().all(|c| c.token_count <= 600));
     }
 
     #[test]
