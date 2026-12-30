@@ -2,7 +2,8 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="gpui-hayro"
+APP_NAME="GlyphStone"
+BIN_NAME="glyphstone"
 PROFILE="${1:-release}"
 
 if [[ "$PROFILE" == "debug" ]]; then
@@ -56,7 +57,7 @@ echo "Assembling ${BUNDLE_DIR}..."
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 
-cp "$TARGET_DIR/$APP_NAME" "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
+cp "$TARGET_DIR/$BIN_NAME" "$BUNDLE_DIR/Contents/MacOS/$APP_NAME"
 cp "$ROOT_DIR/macos/Info.plist" "$BUNDLE_DIR/Contents/Info.plist"
 if [[ -f "$ICNS_PATH" ]]; then
   cp "$ICNS_PATH" "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"

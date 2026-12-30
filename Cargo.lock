@@ -1774,6 +1774,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "glyphstone"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "biv",
+ "dirs",
+ "gpui",
+ "gpui_platform_linux",
+ "gpui_platform_macos",
+ "gpui_platform_windows",
+ "hayro",
+ "hayro-interpret",
+ "hayro-svg",
+ "image",
+ "log",
+ "memmap2",
+ "rfd",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gpu-allocator"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1851,28 +1873,6 @@ dependencies = [
  "waker-fn",
  "windows 0.62.2",
  "zed-scap",
-]
-
-[[package]]
-name = "gpui-hayro"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "biv",
- "dirs",
- "gpui",
- "gpui_platform_linux",
- "gpui_platform_macos",
- "gpui_platform_windows",
- "hayro",
- "hayro-interpret",
- "hayro-svg",
- "image",
- "log",
- "memmap2",
- "rfd",
- "serde",
- "serde_json",
 ]
 
 [[package]]

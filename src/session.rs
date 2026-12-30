@@ -95,7 +95,10 @@ impl Default for AppSession {
 
 impl AppSession {
     pub fn load() -> Self {
-        let Some(path) = session_file_path() else {
+        let path = session_file_path()
+            .filter(|p| p.exists())
+            .or_else(legacy_session_file_path);
+        let Some(path) = path else {
             return Self::default();
         };
         let Ok(contents) = std::fs::read_to_string(&path) else {
@@ -124,6 +127,10 @@ impl AppSession {
 }
 
 fn session_file_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("glyphstone").join("session.json"))
+}
+
+fn legacy_session_file_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("gpui-hayro").join("session.json"))
 }
 

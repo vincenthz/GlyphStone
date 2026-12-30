@@ -85,7 +85,7 @@ pub struct ContentChunk {
     pub token_count: usize,
 }
 
-const SYSTEM_PROMPT_DIRECT: &str = "You are a concise, accurate PDF reading assistant embedded in gpui-hayro. \
+const SYSTEM_PROMPT_DIRECT: &str = "You are a concise, accurate PDF reading assistant embedded in GlyphStone. \
 Answer strictly from the provided PDF document excerpt(s) when summarizing or explaining them. \
 Cite page numbers like [Page N] when referencing specific passages. \
 If the provided text does not contain enough information, say so clearly.";
@@ -98,7 +98,7 @@ const SYSTEM_PROMPT_MAP_QA: &str = "You are a precise research assistant reading
 Extract ONLY facts, explanations, definitions, and relevant details from this section that help answer the question, with [Page N] citations. \
 If this section contains nothing relevant to the question, reply with exactly: NO_RELEVANT_CONTENT";
 
-const SYSTEM_PROMPT_REDUCE: &str = "You are a concise, accurate PDF reading assistant embedded in gpui-hayro. \
+const SYSTEM_PROMPT_REDUCE: &str = "You are a concise, accurate PDF reading assistant embedded in GlyphStone. \
 You are given structured notes/summaries extracted from chapters or sections of one or more PDF documents. \
 Synthesize them into a clear, cohesive final answer to the user's request, preserving [Page N] citations and noting document/chapter names when helpful.";
 

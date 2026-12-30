@@ -179,7 +179,7 @@ impl PdfViewerApp {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        window.set_window_title("gpui-hayro");
+        window.set_window_title("GlyphStone");
 
         let session = AppSession::load();
         let layout_mode = session.layout_mode;
@@ -1178,9 +1178,9 @@ impl PdfViewerApp {
     fn update_window_title(&self, window: &mut Window) {
         let tab = self.current_tab();
         if let Some(doc) = &tab.doc {
-            window.set_window_title(&format!("{} — gpui-hayro", doc.file_name()));
+            window.set_window_title(&format!("{} — GlyphStone", doc.file_name()));
         } else {
-            window.set_window_title("gpui-hayro");
+            window.set_window_title("GlyphStone");
         }
     }
 
@@ -4448,12 +4448,12 @@ fn init_logger() {
 
 fn register_menus(cx: &mut App) {
     cx.set_menus(vec![
-        Menu::new("gpui-hayro").items([
+        Menu::new("GlyphStone").items([
             MenuItem::action("Document Info", ToggleInfo),
             MenuItem::separator(),
             MenuItem::os_submenu("Services", SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Quit gpui-hayro", Quit),
+            MenuItem::action("Quit GlyphStone", Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("Open…", OpenFile),
@@ -4626,7 +4626,7 @@ fn open_main_window(cli_files: Vec<PathBuf>, open_url_rx: OpenUrlReceiver, cx: &
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("gpui-hayro")),
+                title: Some(SharedString::from("GlyphStone")),
                 ..Default::default()
             }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -1053,7 +1053,7 @@ mod tests {
         let (worker, rx) = PdfWorker::spawn();
         worker.load(
             1,
-            PathBuf::from("/nonexistent/does-not-exist-gpui-hayro.pdf"),
+            PathBuf::from("/nonexistent/does-not-exist-glyphstone.pdf"),
             None,
             false,
         );
