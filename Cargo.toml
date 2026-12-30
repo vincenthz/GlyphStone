@@ -4,10 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-gpui = "0.2.2"
-hayro = "0.7.1"
-hayro-interpret = "0.7.0"
-hayro-svg = "0.7.0"
-log = "0.4.29"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+hayro = "0.10.0"
+hayro-interpret = "0.10.0"
+hayro-svg = "0.10.0"
+log = "0.4.35"
 anyhow = "1"
-rfd = "0.16.0"
+rfd = "0.18.0"

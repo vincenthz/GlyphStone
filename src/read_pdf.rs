@@ -1,4 +1,4 @@
-use hayro::{RenderSettings, render};
+use hayro::{PixmapSettings, RenderSettings, render};
 use hayro_interpret::{
     InterpreterSettings,
     hayro_syntax::page::{Page, Pages},
@@ -35,10 +35,17 @@ impl Pdf {
 pub fn render_page_png<'a>(
     interpreter_settings: &InterpreterSettings,
     render_settings: &RenderSettings,
+    pixmap_settings: &PixmapSettings,
     page: &'a Page<'a>,
 ) -> anyhow::Result<Vec<u8>> {
     let cache = hayro::RenderCache::new();
-    let pixmap = render(page, &cache, interpreter_settings, render_settings);
+    let pixmap = render(
+        page,
+        &cache,
+        interpreter_settings,
+        render_settings,
+        pixmap_settings,
+    );
     pixmap
         .into_png()
         .map_err(|e| anyhow::anyhow!("png encoding failed: {:?}", e))
@@ -57,5 +64,3 @@ pub fn render_page_svg<'a>(
     )
     .into_bytes()
 }
-
-

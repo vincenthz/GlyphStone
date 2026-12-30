@@ -5,10 +5,11 @@ use std::{ops::DerefMut, sync::Arc};
 
 use button::Button;
 use gpui::{
-    App, Application, Bounds, Context, Image, ImageFormat, ImageSource, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, Bounds, Context, Image, ImageFormat, ImageSource, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size,
 };
-use hayro::{RenderSettings, vello_cpu::color::palette::css::WHITE};
+use gpui_platform::application;
+use hayro::{PixmapSettings, RenderSettings, vello_cpu::color::palette::css::WHITE};
 
 use crate::read_pdf::Pdf;
 
@@ -197,16 +198,21 @@ fn pdf_to_image(pdf: &Pdf, index: usize, scale: f32) -> anyhow::Result<Arc<Image
         let image = Image::from_bytes(ImageFormat::Svg, svg);
         image
     } else {
-        let render_settings = RenderSettings {
+        let render_settings = RenderSettings::default();
+        let pixmap_settings = PixmapSettings {
             x_scale: scale,
             y_scale: scale,
-            // hayro 0.4 always filled the page with white; 0.7 made it configurable and
-            // defaults to transparent, which leaves pages that don't paint their own
+            // hayro 0.4 always filled the page with white; later versions made it configurable
+            // and default to transparent, which leaves pages that don't paint their own
             // background invisible.
             bg_color: WHITE,
-            ..RenderSettings::default()
         };
-        let png = read_pdf::render_page_png(pdf.interpreter_settings(), &render_settings, page)?;
+        let png = read_pdf::render_page_png(
+            pdf.interpreter_settings(),
+            &render_settings,
+            &pixmap_settings,
+            page,
+        )?;
         let image = Image::from_bytes(ImageFormat::Png, png);
         image
     };
@@ -214,7 +220,7 @@ fn pdf_to_image(pdf: &Pdf, index: usize, scale: f32) -> anyhow::Result<Arc<Image
 }
 
 fn main() -> anyhow::Result<()> {
-    Application::new().run(|cx: &mut App| {
+    application().run(|cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(900.), px(1200.0)), cx);
         cx.open_window(
             WindowOptions {
@@ -230,7 +236,8 @@ fn main() -> anyhow::Result<()> {
                 })
             },
         )
-        .unwrap();
+        .detach_and_log_err(cx);
+        cx.activate(true);
     });
     Ok(())
 }
