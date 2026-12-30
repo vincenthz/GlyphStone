@@ -1,19 +1,35 @@
 use gpui::{App, ClickEvent, ElementId, SharedString, Window, div, prelude::*, rgb};
 
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
 #[derive(IntoElement)]
 pub struct Button {
     id: ElementId,
     label: SharedString,
-    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    disabled: bool,
+    active: bool,
+    on_click: Option<ClickHandler>,
 }
 
 impl Button {
-    pub fn new(id: impl Into<ElementId>, label: SharedString) -> Self {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
-            label,
+            label: label.into(),
+            disabled: false,
+            active: false,
             on_click: None,
         }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
     }
 
     pub fn on_click(
@@ -27,19 +43,34 @@ impl Button {
 
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let (bg, border, text_color, hover_bg) = if self.disabled {
+            (rgb(0x2a2a2e), rgb(0x3a3a40), rgb(0x6e6e77), rgb(0x2a2a2e))
+        } else if self.active {
+            (rgb(0x2563eb), rgb(0x60a5fa), rgb(0xffffff), rgb(0x3b82f6))
+        } else {
+            (rgb(0x1f1f23), rgb(0x52525b), rgb(0xf4f4f5), rgb(0x32323a))
+        };
+
         div()
             .id(self.id)
             .flex()
+            .items_center()
+            .justify_center()
             .text_sm()
-            .border_2()
-            .p_2()
-            .rounded_lg()
-            .border_color(rgb(0xddcccc))
-            .text_color(rgb(0xffffff))
-            .bg(rgb(0x000000))
-            .hover(|style| style.bg(rgb(0x333333)))
-            .when_some(self.on_click, |this, on_click| {
-                this.on_click(move |evt, win, cx| (on_click)(evt, win, cx))
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .text_color(text_color)
+            .bg(bg)
+            .when(!self.disabled, |this| {
+                this.cursor_pointer().hover(|style| style.bg(hover_bg))
+            })
+            .when(!self.disabled, |this| {
+                this.when_some(self.on_click, |this, on_click| {
+                    this.on_click(move |evt, win, cx| (on_click)(evt, win, cx))
+                })
             })
             .child(self.label)
     }
