@@ -38,13 +38,6 @@ pub struct TextSelection {
     pub head: usize,
 }
 
-#[derive(Clone, Debug)]
-pub struct PasswordPromptState {
-    pub path: PathBuf,
-    pub input: String,
-    pub wrong_password: bool,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub modified: Option<SystemTime>,
@@ -241,7 +234,7 @@ pub struct TabState {
     pub page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     pub is_loading: bool,
     pub error: Option<String>,
-    pub password_prompt: Option<PasswordPromptState>,
+    pub pending_password: Option<String>,
     pub pending_path: Option<PathBuf>,
 }
 
@@ -277,7 +270,7 @@ impl TabState {
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
             is_loading: false,
             error: None,
-            password_prompt: None,
+            pending_password: None,
             pending_path: None,
         }
     }
@@ -318,7 +311,7 @@ impl TabState {
         self.pending_restore_page = restore_page;
         self.is_loading = true;
         self.error = None;
-        self.password_prompt = None;
+        self.pending_password = password.clone();
         self.last_requested_keys.clear();
         self.worker.load(doc_id, path, password, keep_state);
     }

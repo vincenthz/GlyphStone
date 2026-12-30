@@ -1,11 +1,11 @@
 mod ai_worker;
-mod button;
 mod pdf_meta;
 mod pdf_text;
 mod read_pdf;
 mod session;
 mod tab;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -19,13 +19,38 @@ use ai_worker::{
     AiEvent, AiTaskKind, AiWorker, ContextScope, DiscoveredModel, DocContextSource, TurnRequest,
     build_scope_sections, discover_cached_models, format_k_tokens,
 };
-use button::Button;
 use gpui::{
-    App, Application, Bounds, ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, OsAction, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
-    SystemMenuType, Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, canvas,
-    div, point, prelude::*, px, rgb, rgba, size,
+    Anchor, App, Application, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
+    Focusable, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, OsAction, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, Subscription, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, point, prelude::*, px, rgb, rgba, size,
+};
+use gpui_component::alert::Alert;
+use gpui_component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_component::collapsible::Collapsible;
+use gpui_component::command::{Command, CommandGroup, CommandItem, CommandState};
+use gpui_component::description_list::{DescriptionItem, DescriptionList};
+use gpui_component::dialog::DialogFooter;
+use gpui_component::empty::{
+    Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
+};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::kbd::Kbd;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::notification::Notification;
+use gpui_component::resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel};
+use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::separator::Separator;
+use gpui_component::spinner::Spinner;
+use gpui_component::status_bar::StatusBar;
+use gpui_component::tab::{Tab, TabBar};
+use gpui_component::tag::Tag;
+use gpui_component::text::TextView;
+use gpui_component::toolbar::{Toolbar, ToolbarGroup};
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Root, Selectable as _,
+    Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
 };
 use pdf_meta::{LinkTarget, OutlineItem, format_file_size};
 use read_pdf::{
@@ -33,16 +58,16 @@ use read_pdf::{
 };
 use session::{AppSession, LayoutMode, ZoomMode};
 use tab::{
-    DocumentState, FileStamp, MAX_ZOOM, MIN_ZOOM, PAGE_GAP, PasswordPromptState, SidebarTab,
-    TabState, TextSelection, VIEWPORT_PADDING, ZOOM_STEP, clamp_zoom, spread_pages,
+    DocumentState, FileStamp, MAX_ZOOM, MIN_ZOOM, PAGE_GAP, SidebarTab, TabState, TextSelection,
+    VIEWPORT_PADDING, ZOOM_STEP, clamp_zoom, spread_pages,
 };
 
 const TAB_BAR_HEIGHT: f32 = 34.0;
-const TOOLBAR_HEIGHT: f32 = 44.0;
-const FIND_BAR_HEIGHT: f32 = 38.0;
-const STATUS_BAR_HEIGHT: f32 = 24.0;
+const TOOLBAR_HEIGHT: f32 = 42.0;
+const FIND_BAR_HEIGHT: f32 = 40.0;
+const STATUS_BAR_HEIGHT: f32 = 26.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
-const AI_PANEL_WIDTH: f32 = 380.0;
+const AI_PANEL_WIDTH: f32 = 390.0;
 
 actions!(
     pdf_viewer,
@@ -69,6 +94,7 @@ actions!(
         CycleLayout,
         ToggleSidebar,
         ToggleAiPanel,
+        ToggleCommandPalette,
         AiSummarize,
         AiExplainPage,
         AiExplainSelection,
@@ -84,16 +110,6 @@ actions!(
         Quit,
     ]
 );
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ActiveInput {
-    None,
-    PageJump,
-    Search,
-    Password,
-    AiPrompt,
-    AiModelSpec,
-}
 
 #[derive(Clone, Debug)]
 enum AiModelStatus {
@@ -132,12 +148,11 @@ struct PdfViewerApp {
     find_bar_open: bool,
     search_query: String,
     search_case_sensitive: bool,
-    page_input: Option<String>,
-    show_info_modal: bool,
-    show_recent_menu: bool,
-    show_export_menu: bool,
+    search_input: Entity<InputState>,
+    page_jump_editing: bool,
+    page_jump_input: Entity<InputState>,
     presentation_mode: bool,
-    status_toast: Option<String>,
+    workspace_split: Entity<ResizableState>,
     _reload_task: Task<()>,
     _open_url_task: Task<()>,
     // AI Assistant (biv)
@@ -146,11 +161,9 @@ struct PdfViewerApp {
     ai_panel_open: bool,
     ai_model_status: AiModelStatus,
     ai_model_spec: String,
-    ai_model_input_focused: bool,
-    ai_prompt_input: String,
-    ai_prompt_focused: bool,
+    ai_model_input: Entity<InputState>,
+    ai_prompt_input: Entity<TextareaState>,
     ai_discovered_models: Vec<DiscoveredModel>,
-    ai_show_model_picker: bool,
     ai_scope: ContextScope,
     ai_thinking: bool,
     ai_use_cpu: bool,
@@ -162,6 +175,7 @@ struct PdfViewerApp {
     ai_context_used: usize,
     ai_session_context: usize,
     ai_error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Focusable for PdfViewerApp {
@@ -191,11 +205,110 @@ impl PdfViewerApp {
         let saved_ai_model = session.ai_model.clone().unwrap_or_default();
         let ai_discovered_models = discover_cached_models();
 
+        apply_reading_theme_to_ui(theme, Some(window), cx);
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in document…"));
+        let page_jump_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Page")
+                .validate(|s, _| s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+        });
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("hf.co/owner/repo:quant or /path/to/model.gguf")
+                .default_value(saved_ai_model.clone())
+        });
+        let ai_prompt_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask anything about the document(s)… (Enter to send, Shift+Enter for newline)")
+                .auto_grow(1, 5)
+                .submit_on_enter(true)
+        });
+        let workspace_split = cx.new(|_| ResizableState::default());
+
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.search_query = q.clone();
+                    let cs = this.search_case_sensitive;
+                    let tab = this.current_tab_mut();
+                    tab.recompute_search(&q, cs);
+                    if let Some(first_hit) = tab.search_matches.first().map(|m| m.page_index) {
+                        this.current_tab_mut().active_match = 0;
+                        this.jump_to_page(first_hit, false, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_search_match(!*shift, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &page_jump_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let parsed = state.read(cx).value().trim().parse::<usize>().ok();
+                    this.page_jump_editing = false;
+                    window.focus(&this.focus_handle, cx);
+                    if let Some(one_based) = parsed
+                        && one_based >= 1
+                    {
+                        this.jump_to_page(one_based - 1, true, window, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                InputEvent::Blur if this.page_jump_editing => {
+                    this.page_jump_editing = false;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ai_model_input,
+            window,
+            |this, state, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.ai_model_spec = state.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    let spec = state.read(cx).value().to_string();
+                    this.load_ai_model(spec, window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &ai_prompt_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = event {
+                    this.ai_submit_prompt(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &workspace_split,
+            |_this, _state, _event: &ResizablePanelEvent, cx| {
+                cx.notify();
+            },
+        ));
+
         let (ai_worker, ai_rx) = AiWorker::spawn();
         let ai_task = cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = ai_rx.recv().await {
-                let ok = this.update_in(cx, |this, _window, cx| {
-                    this.handle_ai_event(event, cx);
+                let ok = this.update_in(cx, |this, window, cx| {
+                    this.handle_ai_event(event, window, cx);
                 });
                 if ok.is_err() {
                     break;
@@ -244,12 +357,11 @@ impl PdfViewerApp {
             find_bar_open: false,
             search_query: String::new(),
             search_case_sensitive: false,
-            page_input: None,
-            show_info_modal: false,
-            show_recent_menu: false,
-            show_export_menu: false,
+            search_input,
+            page_jump_editing: false,
+            page_jump_input,
             presentation_mode: false,
-            status_toast: None,
+            workspace_split,
             _reload_task: reload_task,
             _open_url_task: open_url_task,
             ai_worker,
@@ -257,11 +369,9 @@ impl PdfViewerApp {
             ai_panel_open: false,
             ai_model_status: AiModelStatus::Unloaded,
             ai_model_spec: saved_ai_model,
-            ai_model_input_focused: false,
-            ai_prompt_input: String::new(),
-            ai_prompt_focused: false,
+            ai_model_input,
+            ai_prompt_input,
             ai_discovered_models,
-            ai_show_model_picker: false,
             ai_scope: ContextScope::CurrentDoc,
             ai_thinking,
             ai_use_cpu,
@@ -273,6 +383,7 @@ impl PdfViewerApp {
             ai_context_used: 0,
             ai_session_context: 0,
             ai_error: None,
+            _subscriptions: subscriptions,
         };
 
         if !cli_files.is_empty() {
@@ -314,22 +425,6 @@ impl PdfViewerApp {
         app
     }
 
-    fn active_input(&self) -> ActiveInput {
-        if self.current_tab().password_prompt.is_some() {
-            ActiveInput::Password
-        } else if self.page_input.is_some() {
-            ActiveInput::PageJump
-        } else if self.ai_panel_open && self.ai_model_input_focused {
-            ActiveInput::AiModelSpec
-        } else if self.ai_panel_open && self.ai_prompt_focused {
-            ActiveInput::AiPrompt
-        } else if self.find_bar_open {
-            ActiveInput::Search
-        } else {
-            ActiveInput::None
-        }
-    }
-
     fn current_tab(&self) -> &TabState {
         &self.tabs[self.active_tab]
     }
@@ -361,8 +456,7 @@ impl PdfViewerApp {
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.create_tab(window, cx);
         self.active_tab = idx;
-        self.page_input = None;
-        self.show_info_modal = false;
+        self.page_jump_editing = false;
         self.update_window_title(window);
         cx.notify();
     }
@@ -380,7 +474,61 @@ impl PdfViewerApp {
         } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
-        self.page_input = None;
+        self.page_jump_editing = false;
+        self.persist_session();
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, keep_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if keep_idx >= self.tabs.len() {
+            return;
+        }
+        for i in (0..self.tabs.len()).rev() {
+            if i != keep_idx {
+                self.tabs[i].clear_all_images(window);
+                self.tabs[i].clear_thumbnails(window);
+                self.tabs.remove(i);
+            }
+        }
+        self.active_tab = 0;
+        self.page_jump_editing = false;
+        self.persist_session();
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn close_tabs_to_right(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx + 1 >= self.tabs.len() {
+            return;
+        }
+        for i in (idx + 1..self.tabs.len()).rev() {
+            self.tabs[i].clear_all_images(window);
+            self.tabs[i].clear_thumbnails(window);
+            self.tabs.remove(i);
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = self.tabs.len() - 1;
+        }
+        self.page_jump_editing = false;
+        self.persist_session();
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn reorder_tab(&mut self, from: usize, to: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if from >= self.tabs.len() || to >= self.tabs.len() || from == to {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if self.active_tab == from {
+            self.active_tab = to;
+        } else if from < self.active_tab && to >= self.active_tab {
+            self.active_tab -= 1;
+        } else if from > self.active_tab && to <= self.active_tab {
+            self.active_tab += 1;
+        }
         self.persist_session();
         self.update_window_title(window);
         cx.notify();
@@ -391,9 +539,7 @@ impl PdfViewerApp {
             return;
         }
         self.active_tab = idx;
-        self.page_input = None;
-        self.show_recent_menu = false;
-        self.show_export_menu = false;
+        self.page_jump_editing = false;
         if self.ai_scope != ContextScope::AllDocs {
             self.ai_chat_has_context = false;
         }
@@ -434,9 +580,7 @@ impl PdfViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_recent_menu = false;
-        self.show_export_menu = false;
-        self.page_input = None;
+        self.page_jump_editing = false;
         self.tabs[tab_idx].start_load(path, password, keep_state, restore_page);
         if tab_idx == self.active_tab {
             self.update_window_title(window);
@@ -467,8 +611,6 @@ impl PdfViewerApp {
     }
 
     fn open_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_recent_menu = false;
-        self.show_export_menu = false;
         cx.spawn_in(window, async move |this, cx| {
             if let Some(path) = prompt_for_file().await {
                 let _ = this.update_in(cx, |this, window, cx| {
@@ -485,7 +627,6 @@ impl PdfViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_export_menu = false;
         let tab = self.current_tab();
         let Some(doc) = &tab.doc else {
             return;
@@ -519,7 +660,7 @@ impl PdfViewerApp {
                 .await;
             if let Some(file) = handle {
                 let out_path = file.path().to_path_buf();
-                let _ = this.update_in(cx, |this, _window, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     if let Some(tab) = this.tabs.iter().find(|t| t.id == tab_id) {
                         tab.worker.export_page(ExportRequest {
                             doc_id,
@@ -530,7 +671,7 @@ impl PdfViewerApp {
                             scale: 2.0,
                             output_path: out_path,
                         });
-                        this.status_toast = Some("Exporting page…".into());
+                        window.push_notification(Notification::info("Exporting page…"), cx);
                         cx.notify();
                     }
                 });
@@ -545,7 +686,7 @@ impl PdfViewerApp {
         }
         let mut to_reload = Vec::new();
         for (idx, tab) in self.tabs.iter().enumerate() {
-            if tab.is_loading || tab.password_prompt.is_some() {
+            if tab.is_loading {
                 continue;
             }
             if let Some(doc) = &tab.doc
@@ -557,12 +698,11 @@ impl PdfViewerApp {
         }
         for (idx, path, password) in to_reload {
             log::info!("Auto-reloading modified PDF: {}", path.display());
-            self.status_toast = Some(format!(
-                "Reloaded {}",
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            ));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            window.push_notification(Notification::info(format!("Reloaded {name}")), cx);
             self.open_path_in_tab(idx, path, password, true, None, window, cx);
         }
     }
@@ -591,16 +731,12 @@ impl PdfViewerApp {
                 if self.tabs[tab_idx].active_doc_id != doc_id {
                     return;
                 }
-                let prev_password = self.tabs[tab_idx]
-                    .password_prompt
-                    .as_ref()
-                    .map(|p| p.input.clone())
-                    .or_else(|| {
-                        self.tabs[tab_idx]
-                            .doc
-                            .as_ref()
-                            .and_then(|d| d.password.clone())
-                    });
+                let prev_password = self.tabs[tab_idx].pending_password.take().or_else(|| {
+                    self.tabs[tab_idx]
+                        .doc
+                        .as_ref()
+                        .and_then(|d| d.password.clone())
+                });
                 let restore_page = self.tabs[tab_idx].pending_restore_page.take();
                 let prev_page = self.tabs[tab_idx].page_index;
 
@@ -608,7 +744,6 @@ impl PdfViewerApp {
                 self.tabs[tab_idx].clear_thumbnails(window);
                 self.tabs[tab_idx].is_loading = false;
                 self.tabs[tab_idx].pending_path = None;
-                self.tabs[tab_idx].password_prompt = None;
                 self.tabs[tab_idx].text_extraction_requested = false;
                 self.tabs[tab_idx].selection = None;
                 self.tabs[tab_idx].hovered_link = None;
@@ -664,7 +799,7 @@ impl PdfViewerApp {
 
                 if tab_idx == self.active_tab {
                     self.update_window_title(window);
-                    let (avail_w, avail_h) = self.available_viewport(window);
+                    let (avail_w, avail_h) = self.available_viewport(window, cx);
                     let layout = self.layout_mode;
                     let theme = self.theme;
                     let cover = self.two_page_cover;
@@ -683,11 +818,8 @@ impl PdfViewerApp {
                 }
                 self.tabs[tab_idx].is_loading = false;
                 self.tabs[tab_idx].error = None;
-                self.tabs[tab_idx].password_prompt = Some(PasswordPromptState {
-                    path,
-                    input: String::new(),
-                    wrong_password,
-                });
+                self.tabs[tab_idx].pending_password = None;
+                self.open_password_dialog(tab_idx, path, wrong_password, window, cx);
                 cx.notify();
             }
             WorkerEvent::LoadFailed {
@@ -779,17 +911,22 @@ impl PdfViewerApp {
                 }
             }
             WorkerEvent::Exported { path } => {
-                self.status_toast = Some(format!(
-                    "Exported {}",
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string())
-                ));
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                window.push_notification(
+                    Notification::success(format!("Exported {name}")).title("Export Complete"),
+                    cx,
+                );
                 cx.notify();
             }
             WorkerEvent::ExportFailed { error } => {
                 log::error!("Export failed: {error}");
-                self.status_toast = Some(format!("Export failed: {error}"));
+                window.push_notification(
+                    Notification::error(error).title("Export Failed"),
+                    cx,
+                );
                 cx.notify();
             }
         }
@@ -816,20 +953,18 @@ impl PdfViewerApp {
         self.session.save();
     }
 
-    fn toggle_ai_panel(&mut self, cx: &mut Context<Self>) {
+    fn toggle_ai_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ai_panel_open = !self.ai_panel_open;
         if self.ai_panel_open {
             self.ai_discovered_models = discover_cached_models();
             self.current_tab_mut().ensure_text_extraction_requested();
         } else {
-            self.ai_prompt_focused = false;
-            self.ai_model_input_focused = false;
-            self.ai_show_model_picker = false;
+            window.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
 
-    fn load_ai_model(&mut self, spec: String, cx: &mut Context<Self>) {
+    fn load_ai_model(&mut self, spec: String, window: &mut Window, cx: &mut Context<Self>) {
         let trimmed = spec.trim().to_string();
         if trimmed.is_empty() {
             self.ai_error = Some("Enter a GGUF file path or hf.co/<owner>/<repo>[:quant].".into());
@@ -837,8 +972,11 @@ impl PdfViewerApp {
             return;
         }
         self.ai_model_spec = trimmed.clone();
-        self.ai_model_input_focused = false;
-        self.ai_show_model_picker = false;
+        self.ai_model_input.update(cx, |input, cx| {
+            if input.value().as_ref() != trimmed.as_str() {
+                input.set_value(trimmed.clone(), window, cx);
+            }
+        });
         self.ai_error = None;
         self.ai_generating = false;
         self.ai_chat_has_context = false;
@@ -859,8 +997,8 @@ impl PdfViewerApp {
                 .await;
             if let Some(handle) = file {
                 let path_str = handle.path().display().to_string();
-                let _ = this.update_in(cx, |this, _win, cx| {
-                    this.load_ai_model(path_str, cx);
+                let _ = this.update_in(cx, |this, win, cx| {
+                    this.load_ai_model(path_str, win, cx);
                 });
             }
         })
@@ -1048,12 +1186,14 @@ impl PdfViewerApp {
         );
     }
 
-    fn ai_submit_prompt(&mut self, cx: &mut Context<Self>) {
-        let q = self.ai_prompt_input.trim().to_string();
+    fn ai_submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.ai_prompt_input.read(cx).value().trim().to_string();
         if q.is_empty() {
             return;
         }
-        self.ai_prompt_input.clear();
+        self.ai_prompt_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
         let scope = self.ai_scope;
         let kind = if q.to_ascii_lowercase().contains("summar") {
             AiTaskKind::Summarize
@@ -1063,7 +1203,7 @@ impl PdfViewerApp {
         self.send_ai_request(scope, kind, q.clone(), q, false, cx);
     }
 
-    fn handle_ai_event(&mut self, event: AiEvent, cx: &mut Context<Self>) {
+    fn handle_ai_event(&mut self, event: AiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             AiEvent::ModelLoading { label } => {
                 self.ai_model_status = AiModelStatus::Loading(label);
@@ -1084,10 +1224,14 @@ impl PdfViewerApp {
                     has_mtp,
                 };
                 self.ai_error = None;
-                self.status_toast = Some(format!(
-                    "Loaded {name} in {load_secs:.1}s (adaptive max {} ctx)",
-                    format_k_tokens(max_context)
-                ));
+                window.push_notification(
+                    Notification::success(format!(
+                        "Loaded {name} in {load_secs:.1}s (adaptive max {} ctx)",
+                        format_k_tokens(max_context)
+                    ))
+                    .title("AI Model Ready"),
+                    cx,
+                );
                 cx.notify();
             }
             AiEvent::ModelLoadFailed { error } => {
@@ -1184,15 +1328,26 @@ impl PdfViewerApp {
         }
     }
 
-    fn available_viewport(&self, window: &Window) -> (f32, f32) {
+    fn available_viewport(&self, window: &Window, cx: &App) -> (f32, f32) {
         let vp = window.viewport_size();
+        let split_sizes = self.workspace_split.read(cx).sizes();
         let sidebar_w = if self.sidebar_open && !self.presentation_mode {
-            SIDEBAR_WIDTH
+            split_sizes
+                .first()
+                .copied()
+                .map(f32::from)
+                .filter(|&w| w > 32.0)
+                .unwrap_or(SIDEBAR_WIDTH)
         } else {
             0.0
         };
         let ai_w = if self.ai_panel_open && !self.presentation_mode {
-            AI_PANEL_WIDTH
+            split_sizes
+                .get(2)
+                .copied()
+                .map(f32::from)
+                .filter(|&w| w > 32.0)
+                .unwrap_or(AI_PANEL_WIDTH)
         } else {
             0.0
         };
@@ -1213,6 +1368,19 @@ impl PdfViewerApp {
         (w, h)
     }
 
+    fn start_page_jump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_tab().doc.is_none() {
+            return;
+        }
+        let current = (self.current_tab().page_index + 1).to_string();
+        self.page_jump_editing = true;
+        self.page_jump_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
     fn jump_to_page(
         &mut self,
         target_index: usize,
@@ -1220,9 +1388,9 @@ impl PdfViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let layout = self.layout_mode;
-        self.page_input = None;
+        self.page_jump_editing = false;
         let tab = self.current_tab_mut();
         let Some(count) = tab.doc.as_ref().map(DocumentState::page_count) else {
             return;
@@ -1314,7 +1482,7 @@ impl PdfViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let layout = self.layout_mode;
         let cover = self.two_page_cover;
         let tab = self.current_tab_mut();
@@ -1345,7 +1513,7 @@ impl PdfViewerApp {
     }
 
     fn zoom_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let cur = self.current_tab().effective_zoom(
             self.current_tab().page_index,
             avail_w,
@@ -1357,7 +1525,7 @@ impl PdfViewerApp {
     }
 
     fn zoom_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let cur = self.current_tab().effective_zoom(
             self.current_tab().page_index,
             avail_w,
@@ -1402,8 +1570,14 @@ impl PdfViewerApp {
         cx.notify();
     }
 
-    fn cycle_theme(&mut self, cx: &mut Context<Self>) {
-        self.theme = self.theme.next();
+    fn set_reading_theme(
+        &mut self,
+        theme: ReadingTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme = theme;
+        apply_reading_theme_to_ui(theme, Some(window), cx);
         for tab in &mut self.tabs {
             tab.last_requested_keys.clear();
         }
@@ -1411,13 +1585,26 @@ impl PdfViewerApp {
         cx.notify();
     }
 
-    fn cycle_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout_mode = self.layout_mode.next();
+    fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_reading_theme(self.theme.next(), window, cx);
+    }
+
+    fn set_layout_mode(
+        &mut self,
+        layout: LayoutMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout_mode = layout;
         let page = self.current_tab().page_index;
         for tab in &mut self.tabs {
             tab.last_requested_keys.clear();
         }
         self.jump_to_page(page, false, window, cx);
+    }
+
+    fn cycle_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_layout_mode(self.layout_mode.next(), window, cx);
     }
 
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -1428,7 +1615,12 @@ impl PdfViewerApp {
         cx.notify();
     }
 
-    fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+    fn select_sidebar_tab(
+        &mut self,
+        tab: SidebarTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sidebar_tab = tab;
         self.sidebar_open = true;
         if tab == SidebarTab::Thumbnails {
@@ -1436,19 +1628,23 @@ impl PdfViewerApp {
         } else if tab == SidebarTab::Search {
             self.find_bar_open = true;
             self.current_tab_mut().ensure_text_extraction_requested();
+            self.search_input.update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
     }
 
-    fn toggle_search(&mut self, cx: &mut Context<Self>) {
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.find_bar_open = !self.find_bar_open;
         if self.find_bar_open {
-            self.page_input = None;
+            self.page_jump_editing = false;
             let q = self.search_query.clone();
             let cs = self.search_case_sensitive;
             let tab = self.current_tab_mut();
             tab.ensure_text_extraction_requested();
             tab.recompute_search(&q, cs);
+            self.search_input.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            window.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
@@ -1471,26 +1667,28 @@ impl PdfViewerApp {
     fn toggle_presentation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.presentation_mode = !self.presentation_mode;
         if self.presentation_mode {
-            self.show_info_modal = false;
-            self.show_recent_menu = false;
-            self.show_export_menu = false;
+            window.close_all_dialogs(cx);
             self.find_bar_open = false;
-            self.page_input = None;
+            self.page_jump_editing = false;
+            window.focus(&self.focus_handle, cx);
         }
         window.toggle_fullscreen();
         cx.notify();
     }
 
-    fn copy_selection(&mut self, cx: &mut Context<Self>) {
+    fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = self.current_tab().selected_text() {
             let count = text.chars().count();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_toast = Some(format!("Copied {count} chars"));
+            window.push_notification(
+                Notification::success(format!("Copied {count} characters to clipboard")),
+                cx,
+            );
             cx.notify();
         }
     }
 
-    fn copy_page_text(&mut self, cx: &mut Context<Self>) {
+    fn copy_page_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tab = self.current_tab();
         let Some(doc) = &tab.doc else {
             return;
@@ -1500,10 +1698,13 @@ impl PdfViewerApp {
         {
             let count = pt.text.chars().count();
             cx.write_to_clipboard(ClipboardItem::new_string(pt.text.clone()));
-            self.status_toast = Some(format!(
-                "Copied page {} text ({count} chars)",
-                tab.page_index + 1
-            ));
+            window.push_notification(
+                Notification::success(format!(
+                    "Copied page {} text ({count} characters)",
+                    tab.page_index + 1
+                )),
+                cx,
+            );
             cx.notify();
         }
     }
@@ -1544,11 +1745,7 @@ impl PdfViewerApp {
         if event.button != MouseButton::Left {
             return;
         }
-        self.show_recent_menu = false;
-        self.show_export_menu = false;
-        self.ai_prompt_focused = false;
-        self.ai_model_input_focused = false;
-        self.ai_show_model_picker = false;
+        self.page_jump_editing = false;
         window.focus(&self.focus_handle, cx);
 
         let Some((page_idx, ux, uy)) = self.hit_test_page_point(event.position) else {
@@ -1575,7 +1772,7 @@ impl PdfViewerApp {
                 }
                 LinkTarget::Uri(uri) => {
                     open_external_uri(&uri);
-                    self.status_toast = Some(format!("Opened {uri}"));
+                    window.push_notification(Notification::info(format!("Opened {uri}")), cx);
                     cx.notify();
                 }
             }
@@ -1673,7 +1870,7 @@ impl PdfViewerApp {
         if self.current_tab().doc.is_none() {
             return;
         }
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let current = self.current_tab().effective_zoom(
             self.current_tab().page_index,
             avail_w,
@@ -1696,7 +1893,7 @@ impl PdfViewerApp {
             };
             if dy.abs() >= f32::EPSILON {
                 cx.stop_propagation();
-                let (avail_w, avail_h) = self.available_viewport(window);
+                let (avail_w, avail_h) = self.available_viewport(window, cx);
                 let current = self.current_tab().effective_zoom(
                     self.current_tab().page_index,
                     avail_w,
@@ -1736,235 +1933,421 @@ impl PdfViewerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = event.keystroke.key.as_str();
-        let mods = &event.keystroke.modifiers;
-
-        // Escape exits modals, presentation mode, or active text inputs cleanly.
-        if key == "escape" {
-            if self.current_tab().password_prompt.is_some() {
-                self.current_tab_mut().password_prompt = None;
-                cx.notify();
-                return;
-            }
-            if self.show_info_modal || self.show_recent_menu || self.show_export_menu {
-                self.show_info_modal = false;
-                self.show_recent_menu = false;
-                self.show_export_menu = false;
-                cx.notify();
-                return;
-            }
-            if self.page_input.is_some() {
-                self.page_input = None;
-                cx.notify();
-                return;
-            }
-            if self.ai_model_input_focused || self.ai_prompt_focused || self.ai_show_model_picker {
-                self.ai_model_input_focused = false;
-                self.ai_prompt_focused = false;
-                self.ai_show_model_picker = false;
-                cx.notify();
-                return;
-            }
-            if self.find_bar_open {
-                self.find_bar_open = false;
-                cx.notify();
-                return;
-            }
-            if self.presentation_mode {
-                self.toggle_presentation(window, cx);
-                return;
-            }
-            if self.current_tab().selection.is_some() {
-                self.current_tab_mut().selection = None;
-                cx.notify();
-                return;
-            }
+        if event.keystroke.key.as_str() != "escape" {
+            return;
         }
+        if self.page_jump_editing {
+            self.page_jump_editing = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.find_bar_open {
+            self.find_bar_open = false;
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+        if self.presentation_mode {
+            self.toggle_presentation(window, cx);
+            return;
+        }
+        if self.current_tab().selection.is_some() {
+            self.current_tab_mut().selection = None;
+            cx.notify();
+            return;
+        }
+        if window.has_focused_input(cx) {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
 
-        // Handle active text input modes (Password, PageJump, Search).
-        match self.active_input() {
-            ActiveInput::Password => {
-                if key == "enter" {
-                    if let Some(prompt) = self.current_tab().password_prompt.clone() {
-                        let tab_idx = self.active_tab;
-                        self.open_path_in_tab(
+    fn open_info_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = &self.current_tab().doc else {
+            return;
+        };
+        let meta = doc.metadata.clone();
+        let cur_size = doc
+            .raw_page_size(self.current_tab().page_index)
+            .map(|(w, h)| format!("{w:.0} × {h:.0} pt ({:.1} × {:.1} in)", w / 72.0, h / 72.0))
+            .unwrap_or_else(|| "—".into());
+        let rows: Vec<(&'static str, String)> = vec![
+            ("File", doc.path.display().to_string()),
+            ("Title", meta.title.unwrap_or_else(|| "—".into())),
+            ("Author", meta.author.unwrap_or_else(|| "—".into())),
+            ("Subject", meta.subject.unwrap_or_else(|| "—".into())),
+            ("Keywords", meta.keywords.unwrap_or_else(|| "—".into())),
+            ("Creator", meta.creator.unwrap_or_else(|| "—".into())),
+            ("Producer", meta.producer.unwrap_or_else(|| "—".into())),
+            ("PDF Version", meta.pdf_version),
+            ("Pages", meta.page_count.to_string()),
+            ("Current Page Size", cur_size),
+            ("File Size", format_file_size(meta.file_size_bytes)),
+            (
+                "Text Indexed",
+                format!("{} / {} pages", doc.text_indexed_count, doc.page_count()),
+            ),
+        ];
+
+        window.open_dialog(cx, move |dialog, _, _| {
+            let list = DescriptionList::horizontal()
+                .columns(1)
+                .label_width(px(140.0))
+                .small()
+                .children(
+                    rows.iter()
+                        .map(|(label, val)| DescriptionItem::new(*label).value(val.clone())),
+                );
+
+            dialog
+                .title("Document Information")
+                .width(px(560.0))
+                .child(list)
+                .footer(
+                    DialogFooter::new().child(
+                        Button::new("info-close")
+                            .primary()
+                            .label("Done")
+                            .on_click(|_, window, cx| {
+                                window.close_dialog(cx);
+                            }),
+                    ),
+                )
+        });
+    }
+
+    fn open_password_dialog(
+        &mut self,
+        tab_idx: usize,
+        path: PathBuf,
+        wrong_password: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let pw_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Enter document password…")
+        });
+        let app_weak = cx.entity().downgrade();
+        let path_for_enter = path.clone();
+        cx.subscribe_in(
+            &pw_input,
+            window,
+            move |_this, state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let pw = state.read(cx).value().to_string();
+                    window.close_dialog(cx);
+                    if let Some(app) = app_weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            this.open_path_in_tab(
+                                tab_idx,
+                                path_for_enter.clone(),
+                                Some(pw),
+                                false,
+                                None,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }
+            },
+        )
+        .detach();
+
+        let app_weak = cx.entity().downgrade();
+        let initial_focus = Cell::new(true);
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                pw_input.focus_handle(cx).focus(window, cx);
+            }
+            let pw_for_ok = pw_input.clone();
+            let app_for_ok = app_weak.clone();
+            let path_for_ok = path.clone();
+            let submit = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let pw = pw_for_ok.read(cx).value().to_string();
+                window.close_dialog(cx);
+                if let Some(app) = app_for_ok.upgrade() {
+                    app.update(cx, |this, cx| {
+                        this.open_path_in_tab(
                             tab_idx,
-                            prompt.path,
-                            Some(prompt.input),
+                            path_for_ok.clone(),
+                            Some(pw),
                             false,
                             None,
                             window,
                             cx,
                         );
-                    }
-                    return;
+                    });
                 }
-                if key == "backspace" {
-                    if let Some(p) = &mut self.current_tab_mut().password_prompt {
-                        p.input.pop();
-                    }
-                    cx.notify();
-                    return;
-                }
-                if (mods.platform || mods.control) && key == "v" {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text())
-                        && let Some(p) = &mut self.current_tab_mut().password_prompt
-                    {
-                        p.input.push_str(clip.trim_end_matches(['\r', '\n']));
-                    }
-                    cx.notify();
-                    return;
-                }
-                if !mods.control
-                    && !mods.platform
-                    && !mods.alt
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    if let Some(p) = &mut self.current_tab_mut().password_prompt {
-                        p.input.push_str(ch);
-                    }
-                    cx.notify();
-                }
+            });
+            let submit_btn = submit.clone();
+
+            dialog
+                .title("Password Required")
+                .width(px(420.0))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!("Enter password to unlock \"{file_name}\"")),
+                        )
+                        .when(wrong_password, |this| {
+                            this.child(
+                                Alert::error(
+                                    "pw-wrong",
+                                    "Incorrect password. Please try again.",
+                                )
+                                .small(),
+                            )
+                        })
+                        .child(Input::new(&pw_input).mask_toggle()),
+                )
+                .footer(
+                    DialogFooter::new()
+                        .child(
+                            Button::new("pw-cancel")
+                                .label("Cancel")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("pw-unlock")
+                                .primary()
+                                .label("Unlock")
+                                .on_click(move |_, window, cx| submit_btn(window, cx)),
+                        ),
+                )
+        });
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd_state = cx.new(|cx| CommandState::new(window, cx));
+        let app_weak = cx.entity().downgrade();
+        let has_doc = self.current_tab().doc.is_some();
+        let has_selection = self.current_tab().selected_text().is_some();
+        let initial_focus = Cell::new(true);
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                cmd_state.update(cx, |s, cx| s.focus(window, cx));
             }
-            ActiveInput::PageJump => {
-                if key == "enter" {
-                    let parsed = self
-                        .page_input
-                        .as_deref()
-                        .and_then(|s| s.parse::<usize>().ok());
-                    self.page_input = None;
-                    if let Some(one_based) = parsed
-                        && one_based >= 1
-                    {
-                        self.jump_to_page(one_based - 1, true, window, cx);
-                    } else {
-                        cx.notify();
+            let app_weak = app_weak.clone();
+            let palette = Command::new(&cmd_state)
+                .bordered(false)
+                .highlight_matches(true)
+                .placeholder("Type a command or search actions…")
+                .group(
+                    CommandGroup::new()
+                        .label("File")
+                        .item(
+                            CommandItem::new()
+                                .label("Open PDF…")
+                                .icon(IconName::FolderOpen)
+                                .action(Box::new(OpenFile)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("New Tab")
+                                .icon(IconName::Plus)
+                                .action(Box::new(NewTab)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Close Tab")
+                                .icon(IconName::Close)
+                                .action(Box::new(CloseTab)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Document Information")
+                                .icon(IconName::Info)
+                                .disabled(!has_doc)
+                                .action(Box::new(ToggleInfo)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Export Current Page as PNG (2x)")
+                                .icon(IconName::ExternalLink)
+                                .disabled(!has_doc)
+                                .action(Box::new(ExportPng)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Export Current Page as SVG")
+                                .icon(IconName::FileText)
+                                .disabled(!has_doc)
+                                .action(Box::new(ExportSvg)),
+                        ),
+                )
+                .group(
+                    CommandGroup::new()
+                        .label("View & Navigation")
+                        .item(
+                            CommandItem::new()
+                                .label("Find in Document")
+                                .icon(IconName::Search)
+                                .disabled(!has_doc)
+                                .action(Box::new(ToggleSearch)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Sidebar")
+                                .icon(IconName::PanelLeft)
+                                .action(Box::new(ToggleSidebar)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Fit Page")
+                                .icon(IconName::Maximize)
+                                .disabled(!has_doc)
+                                .action(Box::new(ZoomFitPage)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Fit Width")
+                                .icon(IconName::Frame)
+                                .disabled(!has_doc)
+                                .action(Box::new(ZoomFitWidth)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Actual Size (100%)")
+                                .icon(IconName::Search)
+                                .disabled(!has_doc)
+                                .action(Box::new(ZoomReset)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Cycle Layout (Single / Scroll / 2-Page)")
+                                .icon(IconName::LayoutDashboard)
+                                .action(Box::new(CycleLayout)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Cycle Theme (Light / Sepia / Dark)")
+                                .icon(IconName::Palette)
+                                .action(Box::new(CycleTheme)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Rotate Clockwise")
+                                .icon(IconName::RotateCw)
+                                .disabled(!has_doc)
+                                .action(Box::new(RotateCw)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Auto-Reload")
+                                .icon(IconName::RefreshCw)
+                                .action(Box::new(ToggleAutoReload)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Raster / SVG Renderer")
+                                .icon(IconName::Eye)
+                                .disabled(!has_doc)
+                                .action(Box::new(ToggleRenderMode)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Presentation Mode")
+                                .icon(IconName::Play)
+                                .disabled(!has_doc)
+                                .action(Box::new(TogglePresentation)),
+                        ),
+                )
+                .group(
+                    CommandGroup::new()
+                        .label("AI Assistant (biv)")
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle AI Assistant Panel")
+                                .icon(IconName::Bot)
+                                .action(Box::new(ToggleAiPanel)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Summarize Document")
+                                .icon(IconName::BookOpen)
+                                .disabled(!has_doc)
+                                .action(Box::new(AiSummarize)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Explain Current Page")
+                                .icon(IconName::FileText)
+                                .disabled(!has_doc)
+                                .action(Box::new(AiExplainPage)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Explain Selected Text")
+                                .icon(IconName::Copy)
+                                .disabled(!has_selection)
+                                .action(Box::new(AiExplainSelection)),
+                        ),
+                )
+                .on_confirm(move |path: IndexPath, window, cx| {
+                    window.close_dialog(cx);
+                    if let Some(app) = app_weak.upgrade() {
+                        app.update(cx, |this, cx| {
+                            match (path.section, path.row) {
+                                // File
+                                (0, 0) => this.open_file_dialog(window, cx),
+                                (0, 1) => this.new_tab(window, cx),
+                                (0, 2) => {
+                                    let idx = this.active_tab;
+                                    this.close_tab(idx, window, cx);
+                                }
+                                (0, 3) => this.open_info_dialog(window, cx),
+                                (0, 4) => this.export_current_page(ExportFormat::Png, window, cx),
+                                (0, 5) => this.export_current_page(ExportFormat::Svg, window, cx),
+                                // View & Navigation
+                                (1, 0) => this.toggle_search(window, cx),
+                                (1, 1) => this.toggle_sidebar(cx),
+                                (1, 2) => this.set_zoom_mode(ZoomMode::FitPage, window, cx),
+                                (1, 3) => this.set_zoom_mode(ZoomMode::FitWidth, window, cx),
+                                (1, 4) => this.set_zoom_mode(ZoomMode::Custom(1.0), window, cx),
+                                (1, 5) => this.cycle_layout(window, cx),
+                                (1, 6) => this.cycle_theme(window, cx),
+                                (1, 7) => this.rotate(true, cx),
+                                (1, 8) => {
+                                    this.auto_reload = !this.auto_reload;
+                                    this.persist_session();
+                                    cx.notify();
+                                }
+                                (1, 9) => {
+                                    let tab = this.current_tab_mut();
+                                    tab.render_mode = tab.render_mode.toggled();
+                                    tab.last_requested_keys.clear();
+                                    cx.notify();
+                                }
+                                (1, 10) => this.toggle_presentation(window, cx),
+                                // AI
+                                (2, 0) => this.toggle_ai_panel(window, cx),
+                                (2, 1) => this.ai_summarize(cx),
+                                (2, 2) => this.ai_explain_page(cx),
+                                (2, 3) => this.ai_explain_selection(cx),
+                                _ => {}
+                            }
+                        });
                     }
-                    return;
-                }
-                if key == "backspace" {
-                    if let Some(buf) = &mut self.page_input {
-                        buf.pop();
-                    }
-                    cx.notify();
-                    return;
-                }
-                if key.len() == 1
-                    && key.bytes().all(|b| b.is_ascii_digit())
-                    && let Some(buf) = &mut self.page_input
-                    && buf.len() < 6
-                {
-                    buf.push_str(key);
-                    cx.notify();
-                }
-            }
-            ActiveInput::Search => {
-                if key == "enter" {
-                    self.step_search_match(!mods.shift, window, cx);
-                    return;
-                }
-                if key == "backspace" {
-                    self.search_query.pop();
-                    let q = self.search_query.clone();
-                    let cs = self.search_case_sensitive;
-                    self.current_tab_mut().recompute_search(&q, cs);
-                    cx.notify();
-                    return;
-                }
-                if (mods.platform || mods.control) && key == "v" {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.search_query
-                            .push_str(clip.trim_end_matches(['\r', '\n']));
-                        let q = self.search_query.clone();
-                        let cs = self.search_case_sensitive;
-                        self.current_tab_mut().recompute_search(&q, cs);
-                        cx.notify();
-                    }
-                    return;
-                }
-                if !mods.control
-                    && !mods.platform
-                    && !mods.alt
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.search_query.push_str(ch);
-                    let q = self.search_query.clone();
-                    let cs = self.search_case_sensitive;
-                    let tab = self.current_tab_mut();
-                    tab.recompute_search(&q, cs);
-                    if let Some(first_hit) = tab.search_matches.first().map(|m| m.page_index) {
-                        self.current_tab_mut().active_match = 0;
-                        self.jump_to_page(first_hit, false, window, cx);
-                    } else {
-                        cx.notify();
-                    }
-                }
-            }
-            ActiveInput::AiModelSpec => {
-                if key == "enter" {
-                    let spec = self.ai_model_spec.clone();
-                    self.load_ai_model(spec, cx);
-                    return;
-                }
-                if key == "backspace" {
-                    self.ai_model_spec.pop();
-                    cx.notify();
-                    return;
-                }
-                if (mods.platform || mods.control) && key == "v" {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.ai_model_spec
-                            .push_str(clip.trim_end_matches(['\r', '\n']));
-                        cx.notify();
-                    }
-                    return;
-                }
-                if !mods.control
-                    && !mods.platform
-                    && !mods.alt
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.ai_model_spec.push_str(ch);
-                    cx.notify();
-                }
-            }
-            ActiveInput::AiPrompt => {
-                if key == "enter" && !mods.shift {
-                    self.ai_submit_prompt(cx);
-                    return;
-                }
-                if key == "enter" && mods.shift {
-                    self.ai_prompt_input.push('\n');
-                    cx.notify();
-                    return;
-                }
-                if key == "backspace" {
-                    self.ai_prompt_input.pop();
-                    cx.notify();
-                    return;
-                }
-                if (mods.platform || mods.control) && key == "v" {
-                    if let Some(clip) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                        self.ai_prompt_input.push_str(&clip);
-                        cx.notify();
-                    }
-                    return;
-                }
-                if !mods.control
-                    && !mods.platform
-                    && !mods.alt
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(char::is_control)
-                {
-                    self.ai_prompt_input.push_str(ch);
-                    cx.notify();
-                }
-            }
-            ActiveInput::None => {}
-        }
+                });
+
+            dialog
+                .width(px(540.0))
+                .close_button(false)
+                .p_0()
+                .child(palette)
+        });
     }
 
     fn render_page_box(
@@ -2161,58 +2544,57 @@ impl PdfViewerApp {
         let tab = self.current_tab();
         let active_tab = self.sidebar_tab;
         let current_page = tab.page_index;
+        let theme = cx.theme();
+        let sidebar_bg = theme.sidebar;
+        let border_color = theme.sidebar_border;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let accent_bg = theme.sidebar_accent;
+        let primary = theme.primary;
+        let secondary_bg = theme.secondary;
 
-        div()
-            .w(px(SIDEBAR_WIDTH))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x1b1b1f))
-            .border_r_1()
-            .border_color(rgb(0x33333c))
-            // Sidebar tab selector
+        let active_tab_ix = match active_tab {
+            SidebarTab::Contents => 0,
+            SidebarTab::Thumbnails => 1,
+            SidebarTab::Search => 2,
+        };
+
+        v_flex()
+            .size_full()
+            .bg(sidebar_bg)
+            // Sidebar segmented tab selector
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .w_full()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgb(0x2c2c34))
+                    .border_color(border_color)
                     .child(
-                        Button::new("sb-toc", "Contents")
-                            .compact(true)
-                            .active(active_tab == SidebarTab::Contents)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_sidebar_tab(SidebarTab::Contents, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sb-thumbs", "Pages")
-                            .compact(true)
-                            .active(active_tab == SidebarTab::Thumbnails)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_sidebar_tab(SidebarTab::Thumbnails, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sb-search", "Search")
-                            .compact(true)
-                            .active(active_tab == SidebarTab::Search)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.select_sidebar_tab(SidebarTab::Search, cx);
-                            })),
+                        TabBar::new("sidebar-tabs")
+                            .segmented()
+                            .xsmall()
+                            .selected_index(active_tab_ix)
+                            .on_click(cx.listener(|this, &ix, window, cx| {
+                                let target = match ix {
+                                    0 => SidebarTab::Contents,
+                                    1 => SidebarTab::Thumbnails,
+                                    _ => SidebarTab::Search,
+                                };
+                                this.select_sidebar_tab(target, window, cx);
+                            }))
+                            .child(Tab::new().label("Contents"))
+                            .child(Tab::new().label("Pages"))
+                            .child(Tab::new().label("Search")),
                     ),
             )
-            // Sidebar body
+            // Sidebar body with native-styled overlay scrollbar
             .child(
                 div()
                     .id("sidebar-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .p_2()
+                    .overflow_y_scrollbar()
                     .child(match active_tab {
                         SidebarTab::Contents => {
                             let outline = tab
@@ -2224,7 +2606,7 @@ impl PdfViewerApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgb(0x888894))
+                                    .text_color(muted_fg)
                                     .child("No table of contents in this PDF.")
                             } else {
                                 let mut rows = Vec::new();
@@ -2235,9 +2617,7 @@ impl PdfViewerApp {
                                     &tab.collapsed_outlines,
                                     &mut rows,
                                 );
-                                div()
-                                    .flex()
-                                    .flex_col()
+                                v_flex()
                                     .gap_0p5()
                                     .children(rows.into_iter().map(|row| {
                                         let key_for_toggle = row.key.clone();
@@ -2245,24 +2625,20 @@ impl PdfViewerApp {
                                         let target_page = row.page_index;
                                         let has_children = row.has_children;
                                         let is_current = target_page == Some(current_page);
-                                        div()
+                                        h_flex()
                                             .id(("toc", row.id))
-                                            .flex()
                                             .items_center()
                                             .gap_1()
-                                            .pl(px(row.depth as f32 * 12.0 + 4.0))
+                                            .pl(px(row.depth as f32 * 12.0 + 6.0))
                                             .pr_2()
                                             .py_1()
                                             .rounded_sm()
                                             .text_xs()
-                                            .bg(if is_current {
-                                                rgb(0x27344f)
-                                            } else {
-                                                rgb(0x1b1b1f)
-                                            })
+                                            .text_color(fg)
+                                            .when(is_current, |d| d.bg(accent_bg))
                                             .when(target_page.is_some() || has_children, |d| {
                                                 d.cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0x2a2a33)))
+                                                    .hover(move |s| s.bg(accent_bg))
                                                     .on_click(cx.listener(
                                                         move |this, _, win, cx| {
                                                             if let Some(p) = target_page {
@@ -2283,9 +2659,13 @@ impl PdfViewerApp {
                                                 d.child(
                                                     div()
                                                         .id(("toc-exp", row.id))
-                                                        .w(px(14.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .w(px(16.0))
+                                                        .h(px(16.0))
                                                         .cursor_pointer()
-                                                        .text_color(rgb(0xa1a1aa))
+                                                        .text_color(muted_fg)
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 cx.stop_propagation();
@@ -2300,11 +2680,14 @@ impl PdfViewerApp {
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child(if row.collapsed {
-                                                            "▸"
-                                                        } else {
-                                                            "▾"
-                                                        }),
+                                                        .child(
+                                                            Icon::new(if row.collapsed {
+                                                                IconName::ChevronRight
+                                                            } else {
+                                                                IconName::ChevronDown
+                                                            })
+                                                            .xsmall(),
+                                                        ),
                                                 )
                                             })
                                             .child(
@@ -2318,7 +2701,7 @@ impl PdfViewerApp {
                                                 d.child(
                                                     div()
                                                         .flex_none()
-                                                        .text_color(rgb(0x71717a))
+                                                        .text_color(muted_fg)
                                                         .child(format!("{}", p + 1)),
                                                 )
                                             })
@@ -2331,68 +2714,56 @@ impl PdfViewerApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgb(0x888894))
+                                    .text_color(muted_fg)
                                     .child("Open a PDF to view thumbnails.")
                             } else {
-                                div().flex().flex_col().items_center().gap_3().children(
-                                    (0..count).map(|idx| {
-                                        let is_cur = idx == current_page;
-                                        let (pw, ph) = tab
-                                            .doc
-                                            .as_ref()
-                                            .and_then(|d| d.raw_page_size(idx))
-                                            .unwrap_or((612.0, 792.0));
-                                        let thumb_w = 160.0_f32;
-                                        let thumb_h =
-                                            (thumb_w * (ph / pw.max(1.0))).clamp(60.0, 260.0);
-                                        let thumb = tab.thumbnails.get(&idx).cloned();
+                                v_flex().items_center().gap_3().children((0..count).map(|idx| {
+                                    let is_cur = idx == current_page;
+                                    let (pw, ph) = tab
+                                        .doc
+                                        .as_ref()
+                                        .and_then(|d| d.raw_page_size(idx))
+                                        .unwrap_or((612.0, 792.0));
+                                    let thumb_w = 160.0_f32;
+                                    let thumb_h =
+                                        (thumb_w * (ph / pw.max(1.0))).clamp(60.0, 260.0);
+                                    let thumb = tab.thumbnails.get(&idx).cloned();
 
-                                        div()
-                                            .id(("thumb", idx))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .gap_1()
-                                            .p_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .border_2()
-                                            .border_color(if is_cur {
-                                                rgb(0x3b82f6)
-                                            } else {
-                                                rgb(0x27272e)
-                                            })
-                                            .hover(|s| s.border_color(rgb(0x60a5fa)))
-                                            .on_click(cx.listener(move |this, _, win, cx| {
-                                                this.jump_to_page(idx, true, win, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .w(px(thumb_w))
-                                                    .h(px(thumb_h))
-                                                    .bg(rgb(0xffffff))
-                                                    .overflow_hidden()
-                                                    .when_some(thumb, |d, img| {
-                                                        d.child(
-                                                            gpui::img(gpui::ImageSource::Render(
-                                                                img,
-                                                            ))
+                                    v_flex()
+                                        .id(("thumb", idx))
+                                        .items_center()
+                                        .gap_1()
+                                        .p_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .border_2()
+                                        .border_color(if is_cur { primary } else { border_color })
+                                        .hover(move |s| s.border_color(primary))
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            this.jump_to_page(idx, true, win, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(thumb_w))
+                                                .h(px(thumb_h))
+                                                .bg(rgb(0xffffff))
+                                                .rounded_xs()
+                                                .shadow_sm()
+                                                .overflow_hidden()
+                                                .when_some(thumb, |d, img| {
+                                                    d.child(
+                                                        gpui::img(gpui::ImageSource::Render(img))
                                                             .size_full(),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if is_cur {
-                                                        rgb(0x93c5fd)
-                                                    } else {
-                                                        rgb(0xa1a1aa)
-                                                    })
-                                                    .child(format!("{}", idx + 1)),
-                                            )
-                                    }),
-                                )
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(if is_cur { primary } else { muted_fg })
+                                                .child(format!("{}", idx + 1)),
+                                        )
+                                }))
                             }
                         }
                         SidebarTab::Search => {
@@ -2400,48 +2771,41 @@ impl PdfViewerApp {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgb(0x888894))
+                                    .text_color(muted_fg)
                                     .child("Press Cmd/Ctrl+F and type to search across all pages.")
                             } else if tab.search_matches.is_empty() {
                                 div()
                                     .p_3()
                                     .text_xs()
-                                    .text_color(rgb(0x888894))
+                                    .text_color(muted_fg)
                                     .child("No matches found.")
                             } else {
-                                div().flex().flex_col().gap_1().children(
+                                v_flex().gap_1().children(
                                     tab.search_matches.iter().enumerate().take(200).map(
                                         |(m_idx, m)| {
                                             let is_cur = m_idx == tab.active_match;
                                             let page = m.page_index;
-                                            div()
+                                            v_flex()
                                                 .id(("sres", m_idx))
-                                                .flex()
-                                                .flex_col()
-                                                .gap_0p5()
+                                                .gap_1()
                                                 .p_2()
-                                                .rounded_sm()
+                                                .rounded_md()
                                                 .cursor_pointer()
-                                                .bg(if is_cur {
-                                                    rgb(0x27344f)
-                                                } else {
-                                                    rgb(0x222228)
-                                                })
-                                                .hover(|s| s.bg(rgb(0x2e2e38)))
+                                                .bg(if is_cur { accent_bg } else { secondary_bg })
+                                                .hover(move |s| s.bg(accent_bg))
                                                 .on_click(cx.listener(move |this, _, win, cx| {
                                                     this.current_tab_mut().active_match = m_idx;
                                                     this.jump_to_page(page, true, win, cx);
                                                 }))
                                                 .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(rgb(0x93c5fd))
+                                                    Tag::secondary()
+                                                        .xsmall()
                                                         .child(format!("Page {}", page + 1)),
                                                 )
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .text_color(rgb(0xd4d4d8))
+                                                        .text_color(fg)
                                                         .child(m.snippet.clone()),
                                                 )
                                         },
@@ -2459,6 +2823,20 @@ impl PdfViewerApp {
         let open_docs_count = self.tabs.iter().filter(|t| t.doc.is_some()).count();
         let is_loaded = matches!(self.ai_model_status, AiModelStatus::Loaded { .. });
         let is_loading_model = matches!(self.ai_model_status, AiModelStatus::Loading(_));
+        let prompt_has_text = !self.ai_prompt_input.read(cx).value().trim().is_empty();
+        let model_has_text = !self.ai_model_input.read(cx).value().trim().is_empty();
+
+        let theme = cx.theme();
+        let sidebar_bg = theme.sidebar;
+        let border_color = theme.sidebar_border;
+        let fg = theme.foreground;
+        let muted_fg = theme.muted_foreground;
+        let muted_bg = theme.muted;
+        let secondary_bg = theme.secondary;
+        let primary = theme.primary;
+        let primary_fg = theme.primary_foreground;
+        let success = theme.success;
+        let warning = theme.warning;
 
         let status_line = match &self.ai_model_status {
             AiModelStatus::Unloaded => "No model loaded".to_string(),
@@ -2486,78 +2864,57 @@ impl PdfViewerApp {
             }
         };
 
-        let model_display = if self.ai_model_spec.is_empty() && !self.ai_model_input_focused {
-            "hf.co/owner/repo:quant or /path/to/model.gguf".to_string()
-        } else if self.ai_model_input_focused {
-            format!("{}|", self.ai_model_spec)
-        } else {
-            self.ai_model_spec.clone()
-        };
-
-        let prompt_display = if self.ai_prompt_input.is_empty() && !self.ai_prompt_focused {
-            if self.ai_chat_has_context {
-                "Ask a follow-up question…".to_string()
-            } else {
-                "Ask anything about the document(s)…".to_string()
-            }
-        } else if self.ai_prompt_focused {
-            format!("{}|", self.ai_prompt_input)
-        } else {
-            self.ai_prompt_input.clone()
-        };
-
         let discovered = self.ai_discovered_models.clone();
         let messages = self.ai_messages.clone();
+        let msg_count = messages.len();
+        let ai_generating = self.ai_generating;
+        let app_weak_for_models = cx.entity().downgrade();
 
-        div()
+        v_flex()
             .id("ai-panel")
-            .w(px(AI_PANEL_WIDTH))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .bg(rgb(0x19191e))
-            .border_l_1()
-            .border_color(rgb(0x33333c))
+            .size_full()
+            .bg(sidebar_bg)
             // Header
             .child(
-                div()
-                    .flex()
+                h_flex()
                     .items_center()
                     .justify_between()
                     .px_3()
                     .py_2()
                     .border_b_1()
-                    .border_color(rgb(0x2c2c34))
+                    .border_color(border_color)
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().text_color(rgb(0xf4f4f5)).child("AI (biv)"))
+                            .child(Icon::new(IconName::Bot).small().text_color(primary))
                             .child(
                                 div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(if is_loaded {
-                                        rgb(0x22c55e)
-                                    } else if is_loading_model {
-                                        rgb(0xf59e0b)
-                                    } else {
-                                        rgb(0x52525b)
-                                    }),
-                            ),
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("AI (biv)"),
+                            )
+                            .when(is_loading_model || ai_generating, |d| {
+                                d.child(Spinner::new().xsmall())
+                            })
+                            .when(!is_loading_model && !ai_generating, |d| {
+                                d.child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(
+                                    if is_loaded { success } else { muted_fg },
+                                ))
+                            }),
                     )
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("ai-think", "Think")
-                                    .compact(true)
-                                    .active(self.ai_thinking)
+                                Button::new("ai-think")
+                                    .xsmall()
+                                    .compact()
+                                    .label("Think")
+                                    .selected(self.ai_thinking)
+                                    .tooltip("Toggle chain-of-thought reasoning")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ai_thinking = !this.ai_thinking;
                                         this.persist_session();
@@ -2565,269 +2922,246 @@ impl PdfViewerApp {
                                     })),
                             )
                             .child(
-                                Button::new(
-                                    "ai-backend",
-                                    if self.ai_use_cpu { "CPU" } else { "GPU" },
-                                )
-                                .compact(true)
-                                .active(!self.ai_use_cpu)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_use_cpu = !this.ai_use_cpu;
-                                    this.persist_session();
-                                    cx.notify();
-                                })),
+                                Button::new("ai-backend")
+                                    .xsmall()
+                                    .compact()
+                                    .icon(IconName::Cpu)
+                                    .label(if self.ai_use_cpu { "CPU" } else { "GPU" })
+                                    .selected(!self.ai_use_cpu)
+                                    .tooltip("Switch between Metal GPU and CPU inference")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ai_use_cpu = !this.ai_use_cpu;
+                                        this.persist_session();
+                                        cx.notify();
+                                    })),
                             )
                             .child(
-                                Button::new("ai-reset", "Clear")
-                                    .compact(true)
-                                    .disabled(self.ai_messages.is_empty() && !self.ai_generating)
+                                Button::new("ai-reset")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Delete)
+                                    .tooltip("Clear conversation")
+                                    .disabled(self.ai_messages.is_empty() && !ai_generating)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reset_ai_chat(cx);
                                     })),
                             )
-                            .child(Button::new("ai-close", "×").compact(true).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.toggle_ai_panel(cx);
-                                }),
-                            )),
+                            .child(
+                                Button::new("ai-close")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .tooltip("Close AI panel")
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.toggle_ai_panel(win, cx);
+                                    })),
+                            ),
                     ),
             )
             // Model Bar
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                v_flex()
                     .gap_1p5()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgb(0x2c2c34))
+                    .border_color(border_color)
                     .child(
                         div()
                             .text_xs()
                             .text_color(if is_loaded {
-                                rgb(0x86efac)
+                                success
+                            } else if is_loading_model {
+                                warning
                             } else {
-                                rgb(0x9ca3af)
+                                muted_fg
                             })
                             .overflow_hidden()
                             .child(status_line),
                     )
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
                             .items_center()
                             .gap_1()
                             .child(
                                 div()
-                                    .id("ai-model-input")
                                     .flex_1()
                                     .min_w_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .bg(rgb(0x121216))
-                                    .border_1()
-                                    .border_color(if self.ai_model_input_focused {
-                                        rgb(0x60a5fa)
-                                    } else {
-                                        rgb(0x32323c)
-                                    })
-                                    .text_xs()
-                                    .text_color(if self.ai_model_spec.is_empty() {
-                                        rgb(0x71717a)
-                                    } else {
-                                        rgb(0xe4e4e7)
-                                    })
-                                    .overflow_hidden()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ai_model_input_focused = true;
-                                        this.ai_prompt_focused = false;
-                                        this.page_input = None;
-                                        cx.notify();
-                                    }))
-                                    .child(model_display),
+                                    .child(Input::new(&self.ai_model_input).xsmall().cleanable(true)),
                             )
                             .child(
-                                Button::new("ai-load", if is_loading_model { "…" } else { "Load" })
-                                    .compact(true)
-                                    .disabled(is_loading_model || self.ai_model_spec.trim().is_empty())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let spec = this.ai_model_spec.clone();
-                                        this.load_ai_model(spec, cx);
+                                Button::new("ai-load")
+                                    .xsmall()
+                                    .primary()
+                                    .label(if is_loading_model { "…" } else { "Load" })
+                                    .disabled(is_loading_model || !model_has_text)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        let spec = this.ai_model_input.read(cx).value().to_string();
+                                        this.load_ai_model(spec, win, cx);
                                     })),
                             )
                             .child(
-                                Button::new("ai-browse", "GGUF")
-                                    .compact(true)
+                                Button::new("ai-browse")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Browse local GGUF model")
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         this.browse_ai_model(win, cx);
                                     })),
                             )
                             .when(is_loaded, |d| {
-                                d.child(Button::new("ai-unload", "Eject").compact(true).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.ai_worker.unload_model();
-                                        cx.notify();
-                                    }),
-                                ))
+                                d.child(
+                                    Button::new("ai-unload")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Eject")
+                                        .tooltip("Unload model from memory")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.ai_worker.unload_model();
+                                            cx.notify();
+                                        })),
+                                )
                             }),
                     )
                     .when(!discovered.is_empty(), |d| {
+                        let count = discovered.len();
+                        let models_for_menu = discovered.clone();
+                        let app_weak = app_weak_for_models.clone();
                         d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .id("ai-cache-toggle")
-                                        .text_xs()
-                                        .text_color(rgb(0x93c5fd))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ai_show_model_picker = !this.ai_show_model_picker;
-                                            cx.notify();
-                                        }))
-                                        .child(format!(
-                                            "{} Cached HF Models ({})",
-                                            if self.ai_show_model_picker { "▾" } else { "▸" },
-                                            discovered.len()
-                                        )),
-                                )
-                                .when(self.ai_show_model_picker, |box_div| {
-                                    box_div.child(
-                                        div()
-                                            .max_h(px(130.0))
-                                            .id("ai-cache-list")
-                                            .overflow_y_scroll()
-                                            .p_1()
-                                            .rounded_md()
-                                            .bg(rgb(0x131318))
-                                            .border_1()
-                                            .border_color(rgb(0x2c2c34))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
-                                            .children(discovered.into_iter().enumerate().map(
-                                                |(i, m)| {
-                                                    let path_str = m.path.display().to_string();
-                                                    div()
-                                                        .id(("hf-mod", i))
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_sm()
-                                                        .text_xs()
-                                                        .text_color(rgb(0xd4d4d8))
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.bg(rgb(0x272732)))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.load_ai_model(
-                                                                    path_str.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child(m.label)
-                                                },
-                                            )),
-                                    )
+                            Button::new("ai-cached-models")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::HardDrive)
+                                .label(format!("Cached HF Models ({count})"))
+                                .dropdown_caret(true)
+                                .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                                    menu = menu.scrollable(true).max_h(px(240.0));
+                                    for m in &models_for_menu {
+                                        let path_str = m.path.display().to_string();
+                                        let app_weak = app_weak.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(m.label.clone())
+                                                .icon(IconName::HardDrive)
+                                                .on_click(move |_, window, cx| {
+                                                    if let Some(app) = app_weak.upgrade() {
+                                                        app.update(cx, |this, cx| {
+                                                            this.load_ai_model(
+                                                                path_str.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }
+                                                }),
+                                        );
+                                    }
+                                    menu
                                 }),
                         )
                     }),
             )
             // Context Scope + Quick Action Buttons
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                v_flex()
                     .gap_1p5()
                     .p_2()
                     .border_b_1()
-                    .border_color(rgb(0x2c2c34))
+                    .border_color(border_color)
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
                             .items_center()
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(0x888894)).child("Scope:"))
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(muted_fg).child("Scope:"))
                             .child(
-                                Button::new("scope-sel", "Selection")
-                                    .compact(true)
-                                    .disabled(!has_selection)
-                                    .active(self.ai_scope == ContextScope::Selection)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ai_scope = ContextScope::Selection;
-                                        this.ai_chat_has_context = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("scope-page", "Page")
-                                    .compact(true)
-                                    .disabled(!has_doc)
-                                    .active(self.ai_scope == ContextScope::CurrentPage)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ai_scope = ContextScope::CurrentPage;
-                                        this.ai_chat_has_context = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("scope-doc", "Document")
-                                    .compact(true)
-                                    .disabled(!has_doc)
-                                    .active(self.ai_scope == ContextScope::CurrentDoc)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.ai_scope = ContextScope::CurrentDoc;
-                                        this.ai_chat_has_context = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(
-                                    "scope-all",
-                                    if open_docs_count > 1 {
-                                        format!("All ({open_docs_count})")
-                                    } else {
-                                        "All Docs".into()
-                                    },
-                                )
-                                .compact(true)
-                                .disabled(open_docs_count == 0)
-                                .active(self.ai_scope == ContextScope::AllDocs)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_scope = ContextScope::AllDocs;
-                                    this.ai_chat_has_context = false;
-                                    cx.notify();
-                                })),
+                                ButtonGroup::new("ai-scope-group")
+                                    .xsmall()
+                                    .compact()
+                                    .outline()
+                                    .child(
+                                        Button::new("scope-sel")
+                                            .label("Sel")
+                                            .tooltip("Use selected PDF text")
+                                            .disabled(!has_selection)
+                                            .selected(self.ai_scope == ContextScope::Selection)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ai_scope = ContextScope::Selection;
+                                                this.ai_chat_has_context = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("scope-page")
+                                            .label("Page")
+                                            .tooltip("Use current page")
+                                            .disabled(!has_doc)
+                                            .selected(self.ai_scope == ContextScope::CurrentPage)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ai_scope = ContextScope::CurrentPage;
+                                                this.ai_chat_has_context = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("scope-doc")
+                                            .label("Doc")
+                                            .tooltip("Use current document")
+                                            .disabled(!has_doc)
+                                            .selected(self.ai_scope == ContextScope::CurrentDoc)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ai_scope = ContextScope::CurrentDoc;
+                                                this.ai_chat_has_context = false;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("scope-all")
+                                            .label(if open_docs_count > 1 {
+                                                format!("All ({open_docs_count})")
+                                            } else {
+                                                "All".into()
+                                            })
+                                            .tooltip("Use all open PDF documents")
+                                            .disabled(open_docs_count == 0)
+                                            .selected(self.ai_scope == ContextScope::AllDocs)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.ai_scope = ContextScope::AllDocs;
+                                                this.ai_chat_has_context = false;
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
-                        div()
-                            .flex()
+                        h_flex()
                             .items_center()
                             .gap_1()
                             .child(
-                                Button::new("ai-act-sum", "Summarize")
-                                    .compact(true)
+                                Button::new("ai-act-sum")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::BookOpen)
+                                    .label("Summarize")
                                     .disabled(!has_doc || !is_loaded)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ai_summarize(cx);
                                     })),
                             )
                             .child(
-                                Button::new("ai-act-exp", "Explain Page")
-                                    .compact(true)
+                                Button::new("ai-act-exp")
+                                    .xsmall()
+                                    .outline()
+                                    .icon(IconName::FileText)
+                                    .label("Explain Page")
                                     .disabled(!has_doc || !is_loaded)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ai_explain_page(cx);
                                     })),
                             )
                             .child(
-                                Button::new("ai-act-sel", "Explain Selection")
-                                    .compact(true)
+                                Button::new("ai-act-sel")
+                                    .xsmall()
+                                    .outline()
+                                    .label("Explain Sel")
                                     .disabled(!has_selection || !is_loaded)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.ai_explain_selection(cx);
@@ -2838,407 +3172,198 @@ impl PdfViewerApp {
             // Optional AI Error Banner
             .when_some(self.ai_error.clone(), |panel, err| {
                 panel.child(
-                    div()
-                        .px_3()
-                        .py_1p5()
-                        .bg(rgb(0x7f1d1d))
-                        .text_xs()
-                        .text_color(rgb(0xfecaca))
-                        .child(err),
+                    div().p_2().child(
+                        Alert::error("ai-error", err)
+                            .small()
+                            .on_close(cx.listener(|this, _, _, cx| {
+                                this.ai_error = None;
+                                cx.notify();
+                            })),
+                    ),
                 )
             })
-            // Conversation Stream
+            // Conversation Stream with Markdown + Collapsible Reasoning + Overlay Scrollbar
             .child(
                 div()
                     .id("ai-messages-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(messages.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .p_3()
-                                .rounded_md()
-                                .bg(rgb(0x1f1f26))
-                                .text_xs()
-                                .text_color(rgb(0x9ca3af))
-                                .child(
-                                    "Local inference powered by biv (Metal / CPU). Load a supported GGUF model (e.g. Qwen3.5, Qwen3.8, Qwen4, Flint, Inkling-2), then click Summarize, Explain Page, Explain Selection, or ask any question across your open PDF(s).",
-                                ),
-                        )
-                    })
-                    .children(messages.into_iter().enumerate().map(|(idx, msg)| {
-                        if msg.is_user {
-                            div()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(rgb(0x1e3a5f))
-                                .text_xs()
-                                .text_color(rgb(0xeff6ff))
-                                .child(msg.label)
-                        } else {
-                            let has_thinking = !msg.thinking.is_empty();
-                            let answer_for_copy = msg.answer.clone();
-                            div()
-                                .p_2p5()
-                                .rounded_md()
-                                .bg(rgb(0x222229))
-                                .border_1()
-                                .border_color(rgb(0x32323c))
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .child(
+                    .overflow_y_scrollbar()
+                    .child(
+                        v_flex()
+                            .gap_3()
+                            .when(messages.is_empty(), |d| {
+                                d.child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(secondary_bg)
+                                        .border_1()
+                                        .border_color(border_color)
                                         .text_xs()
-                                        .text_color(rgb(0x9ca3af))
-                                        .child(msg.status)
-                                        .when(!msg.answer.is_empty(), |hdr| {
-                                            hdr.child(
-                                                div()
-                                                    .id(("ai-copy", idx))
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .cursor_pointer()
-                                                    .text_color(rgb(0x93c5fd))
-                                                    .hover(|s| s.bg(rgb(0x2e2e38)))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    answer_for_copy.clone(),
-                                                                ),
-                                                            );
-                                                            this.status_toast =
-                                                                Some("Copied AI response".into());
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("Copy"),
-                                            )
-                                        }),
+                                        .text_color(muted_fg)
+                                        .child(
+                                            "Local inference powered by biv (Metal / CPU). Load a supported GGUF model (e.g. Qwen3.5, Qwen3.8, Qwen4, Flint, Inkling-2), then click Summarize, Explain Page, Explain Selection, or ask any question across your open PDF(s).",
+                                        ),
                                 )
-                                .when(has_thinking, |body| {
-                                    body.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .id(("ai-think-tog", idx))
-                                                    .text_xs()
-                                                    .text_color(rgb(0x71717a))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            if let Some(m) =
-                                                                this.ai_messages.get_mut(idx)
-                                                            {
-                                                                m.show_thinking =
-                                                                    !m.show_thinking;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                                    .child(if msg.show_thinking {
-                                                        "▾ Reasoning"
-                                                    } else {
-                                                        "▸ Reasoning (click to expand)"
-                                                    }),
-                                            )
-                                            .when(msg.show_thinking, |tb| {
-                                                tb.child(
-                                                    div()
-                                                        .p_2()
-                                                        .rounded_sm()
-                                                        .bg(rgb(0x18181d))
-                                                        .text_xs()
-                                                        .text_color(rgb(0x888894))
-                                                        .child(msg.thinking),
+                            })
+                            .children(messages.into_iter().enumerate().map(|(idx, msg)| {
+                                if msg.is_user {
+                                    div()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(primary)
+                                        .text_xs()
+                                        .text_color(primary_fg)
+                                        .child(msg.label)
+                                } else {
+                                    let has_thinking = !msg.thinking.is_empty();
+                                    let is_streaming = ai_generating && idx + 1 == msg_count;
+                                    let answer_for_copy = msg.answer.clone();
+                                    v_flex()
+                                        .p_2p5()
+                                        .rounded_md()
+                                        .bg(secondary_bg)
+                                        .border_1()
+                                        .border_color(border_color)
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(
+                                                    h_flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(is_streaming, |h| {
+                                                            h.child(Spinner::new().xsmall())
+                                                        })
+                                                        .child(msg.status),
                                                 )
-                                            }),
-                                    )
-                                })
-                                .when(!msg.answer.is_empty(), |body| {
-                                    body.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(0xf4f4f5))
-                                            .child(msg.answer),
-                                    )
-                                })
-                        }
-                    })),
+                                                .when(!msg.answer.is_empty(), |hdr| {
+                                                    hdr.child(
+                                                        Button::new(("ai-copy", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(IconName::Copy)
+                                                            .tooltip("Copy response")
+                                                            .on_click(cx.listener(
+                                                                move |_this, _, win, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            answer_for_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    win.push_notification(
+                                                                        Notification::success(
+                                                                            "Copied AI response",
+                                                                        ),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                }),
+                                        )
+                                        .when(has_thinking, |body| {
+                                            body.child(
+                                                Collapsible::new()
+                                                    .open(msg.show_thinking)
+                                                    .motion_id(("ai-think-col", idx))
+                                                    .child(
+                                                        Button::new(("ai-think-tog", idx))
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(if msg.show_thinking {
+                                                                IconName::ChevronDown
+                                                            } else {
+                                                                IconName::ChevronRight
+                                                            })
+                                                            .label("Reasoning")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if let Some(m) = this
+                                                                        .ai_messages
+                                                                        .get_mut(idx)
+                                                                    {
+                                                                        m.show_thinking =
+                                                                            !m.show_thinking;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                                    .content(
+                                                        div()
+                                                            .mt_1()
+                                                            .p_2()
+                                                            .rounded_sm()
+                                                            .bg(muted_bg)
+                                                            .text_xs()
+                                                            .text_color(muted_fg)
+                                                            .child(msg.thinking),
+                                                    ),
+                                            )
+                                        })
+                                        .when(!msg.answer.is_empty(), |body| {
+                                            body.child(
+                                                div().text_xs().text_color(fg).child(
+                                                    TextView::markdown(
+                                                        ("ai-md", idx),
+                                                        msg.answer,
+                                                    )
+                                                    .selectable(true)
+                                                    .stream_fade(is_streaming),
+                                                ),
+                                            )
+                                        })
+                                }
+                            })),
+                    ),
             )
-            // Bottom Prompt Composer
+            // Bottom Auto-Growing Textarea Prompt Composer
             .child(
-                div()
+                h_flex()
                     .p_2()
                     .border_t_1()
-                    .border_color(rgb(0x2c2c34))
-                    .flex()
-                    .items_center()
+                    .border_color(border_color)
+                    .items_end()
                     .gap_1p5()
                     .child(
                         div()
-                            .id("ai-prompt-input")
                             .flex_1()
                             .min_w_0()
-                            .min_h(px(32.0))
-                            .max_h(px(96.0))
-                            .px_2()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(rgb(0x121216))
-                            .border_1()
-                            .border_color(if self.ai_prompt_focused {
-                                rgb(0x60a5fa)
-                            } else {
-                                rgb(0x32323c)
-                            })
-                            .text_xs()
-                            .text_color(if self.ai_prompt_input.is_empty() {
-                                rgb(0x71717a)
-                            } else {
-                                rgb(0xf4f4f5)
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_prompt_focused = true;
-                                this.ai_model_input_focused = false;
-                                this.page_input = None;
-                                cx.notify();
-                            }))
-                            .child(prompt_display),
+                            .child(Textarea::new(&self.ai_prompt_input).small()),
                     )
-                    .when(self.ai_generating, |row| {
+                    .when(ai_generating, |row| {
                         row.child(
-                            Button::new("ai-stop", "Stop")
-                                .compact(true)
-                                .active(true)
+                            Button::new("ai-stop")
+                                .small()
+                                .danger()
+                                .icon(IconName::Square)
+                                .label("Stop")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.ai_worker.stop_generation();
                                     cx.notify();
                                 })),
                         )
                     })
-                    .when(!self.ai_generating, |row| {
+                    .when(!ai_generating, |row| {
                         row.child(
-                            Button::new("ai-send", "Ask")
-                                .compact(true)
-                                .active(is_loaded && !self.ai_prompt_input.trim().is_empty())
-                                .disabled(!is_loaded || self.ai_prompt_input.trim().is_empty())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_submit_prompt(cx);
+                            Button::new("ai-send")
+                                .small()
+                                .primary()
+                                .label("Ask")
+                                .disabled(!is_loaded || !prompt_has_text)
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.ai_submit_prompt(win, cx);
                                 })),
                         )
                     }),
-            )
-    }
-
-    fn render_info_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(doc) = &self.current_tab().doc else {
-            return div().id("info-empty");
-        };
-        let meta = &doc.metadata;
-        let cur_size = doc
-            .raw_page_size(self.current_tab().page_index)
-            .map(|(w, h)| format!("{w:.0} × {h:.0} pt ({:.1} × {:.1} in)", w / 72.0, h / 72.0))
-            .unwrap_or_else(|| "—".into());
-        let rows: Vec<(&str, String)> = vec![
-            ("File", doc.path.display().to_string()),
-            ("Title", meta.title.clone().unwrap_or_else(|| "—".into())),
-            ("Author", meta.author.clone().unwrap_or_else(|| "—".into())),
-            (
-                "Subject",
-                meta.subject.clone().unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Keywords",
-                meta.keywords.clone().unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Creator",
-                meta.creator.clone().unwrap_or_else(|| "—".into()),
-            ),
-            (
-                "Producer",
-                meta.producer.clone().unwrap_or_else(|| "—".into()),
-            ),
-            ("PDF Version", meta.pdf_version.clone()),
-            ("Pages", meta.page_count.to_string()),
-            ("Current Page Size", cur_size),
-            ("File Size", format_file_size(meta.file_size_bytes)),
-            (
-                "Text Indexed",
-                format!("{} / {} pages", doc.text_indexed_count, doc.page_count()),
-            ),
-        ];
-
-        div()
-            .id("info-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000088))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_info_modal = false;
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("info-card")
-                    .w(px(500.0))
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0x1f1f24))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pb_2()
-                            .border_b_1()
-                            .border_color(rgb(0x33333c))
-                            .child(div().text_base().child("Document Information"))
-                            .child(Button::new("close-info", "×").compact(true).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.show_info_modal = false;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .children(rows.into_iter().map(|(label, val)| {
-                        div()
-                            .flex()
-                            .gap_3()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .w(px(120.0))
-                                    .flex_none()
-                                    .text_color(rgb(0x9ca3af))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child(val),
-                            )
-                    })),
-            )
-    }
-
-    fn render_password_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(prompt) = &self.current_tab().password_prompt else {
-            return div().id("pw-empty");
-        };
-        let masked: String = "•".repeat(prompt.input.chars().count());
-        let file_name = prompt
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| prompt.path.display().to_string());
-
-        div()
-            .id("pw-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000099))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w(px(400.0))
-                    .p_4()
-                    .rounded_lg()
-                    .bg(rgb(0x1f1f24))
-                    .border_1()
-                    .border_color(rgb(0x3f3f46))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(div().text_base().child("Password Required"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0xa1a1aa))
-                            .child(format!("Enter password to unlock \"{file_name}\"")),
-                    )
-                    .when(prompt.wrong_password, |d| {
-                        d.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xfca5a5))
-                                .child("Incorrect password. Please try again."),
-                        )
-                    })
-                    .child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(0x141418))
-                            .border_1()
-                            .border_color(rgb(0x60a5fa))
-                            .text_sm()
-                            .child(format!("{masked}|")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(Button::new("pw-cancel", "Cancel").compact(true).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.current_tab_mut().password_prompt = None;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                Button::new("pw-ok", "Unlock")
-                                    .compact(true)
-                                    .active(true)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if let Some(p) = this.current_tab().password_prompt.clone()
-                                        {
-                                            let idx = this.active_tab;
-                                            this.open_path_in_tab(
-                                                idx,
-                                                p.path,
-                                                Some(p.input),
-                                                false,
-                                                None,
-                                                win,
-                                                cx,
-                                            );
-                                        }
-                                    })),
-                            ),
-                    ),
             )
     }
 }
@@ -3286,7 +3411,7 @@ fn collect_outline_rows(
 
 impl Render for PdfViewerApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (avail_w, avail_h) = self.available_viewport(window);
+        let (avail_w, avail_h) = self.available_viewport(window, cx);
         let layout = self.layout_mode;
         let theme = self.theme;
         let cover = self.two_page_cover;
@@ -3313,16 +3438,21 @@ impl Render for PdfViewerApp {
         let can_forward = tab.nav_history.can_forward();
         let is_svg = tab.render_mode == RenderMode::Svg;
         let is_tiled = tab.displayed_tile.is_some();
+        let has_selection = tab.selected_text().is_some();
 
-        let key_ctx = match self.active_input() {
-            ActiveInput::None => "PdfViewer",
-            _ => "TextInput",
-        };
+        let ui_theme = cx.theme();
+        let title_bar_bg = ui_theme.title_bar;
+        let border_color = ui_theme.border;
+        let fg = ui_theme.foreground;
+        let muted_fg = ui_theme.muted_foreground;
+        let secondary_bg = ui_theme.secondary;
+        let accent_bg = ui_theme.accent;
+        let card_bg = ui_theme.background;
 
-        let page_indicator_label = if let Some(buf) = &self.page_input {
-            format!("[{buf}|] / {page_count}")
+        let key_ctx = if window.has_focused_input(cx) || window.has_active_dialog(cx) {
+            "TextInput"
         } else {
-            format!("{current_page_display} / {page_count}")
+            "PdfViewer"
         };
 
         let match_counter = if self.search_query.trim().is_empty() {
@@ -3346,78 +3476,198 @@ impl Render for PdfViewerApp {
         });
 
         let viewport_bg = match self.theme {
-            ReadingTheme::Light => rgb(0x323238),
-            ReadingTheme::Sepia => rgb(0x2e2a24),
+            ReadingTheme::Light => rgb(0xe4e4e7),
+            ReadingTheme::Sepia => rgb(0xddd4c0),
             ReadingTheme::Dark => rgb(0x141418),
+        };
+        let placeholder_bg = match self.theme {
+            ReadingTheme::Light => rgb(0xd4d4d8),
+            ReadingTheme::Sepia => rgb(0xcfc4ad),
+            ReadingTheme::Dark => rgb(0x26262c),
         };
 
         // Build viewport content according to LayoutMode.
         let viewport_content = if !has_doc {
             let recents = self.session.recent_files.clone();
+            let is_loading = tab.is_loading;
+            let k_open_label = if cfg!(target_os = "macos") { "⌘O" } else { "Ctrl+O" };
+            let k_cmd_label = if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" };
+            let k_find_label = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
+
             div()
                 .size_full()
                 .flex()
-                .flex_col()
                 .items_center()
                 .justify_center()
-                .gap_3()
-                .text_color(rgb(0xa1a1aa))
-                .child(div().text_lg().text_color(rgb(0xe4e4e7)).child(
-                    if tab.is_loading {
-                        "Loading PDF…"
-                    } else {
-                        "Open a PDF or drop a file here"
-                    },
-                ))
-                .when(!tab.is_loading, |d| {
-                    d.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x71717a))
-                            .child("Cmd/Ctrl+O Open · Cmd/Ctrl+F Search · B Sidebar · R Rotate · T Theme · Cmd/Ctrl+Shift+F Present"),
-                    )
-                })
-                .when(!recents.is_empty() && !tab.is_loading, |d| {
-                    d.child(
-                        div()
-                            .mt_4()
-                            .w(px(380.0))
-                            .p_3()
-                            .rounded_lg()
-                            .bg(rgb(0x1e1e23))
-                            .border_1()
-                            .border_color(rgb(0x33333c))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(0x888894))
-                                    .pb_1()
-                                    .child("Recent Files"),
+                .p_6()
+                .child(
+                    Empty::new()
+                        .max_w(px(480.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .shadow_sm()
+                        .header(
+                            EmptyHeader::new()
+                                .media(
+                                    EmptyMedia::new()
+                                        .with_variant(EmptyMediaVariant::Icon)
+                                        .child(if is_loading {
+                                            Spinner::new().into_any_element()
+                                        } else {
+                                            Icon::new(IconName::BookOpen).into_any_element()
+                                        }),
+                                )
+                                .title(EmptyTitle::new().child(if is_loading {
+                                    "Loading PDF…"
+                                } else {
+                                    "Open a PDF or drop a file here"
+                                }))
+                                .description(EmptyDescription::new().child(if is_loading {
+                                    "Preparing pages and extracting document outline…"
+                                } else {
+                                    "Fast GPU-accelerated PDF viewer with embedded local AI."
+                                })),
+                        )
+                        .when(!is_loading, |empty| {
+                            empty.content(
+                                EmptyContent::new()
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .justify_center()
+                                            .child(
+                                                Button::new("empty-open")
+                                                    .primary()
+                                                    .small()
+                                                    .icon(IconName::FolderOpen)
+                                                    .label("Open PDF")
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.open_file_dialog(win, cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("empty-palette")
+                                                    .outline()
+                                                    .small()
+                                                    .icon(IconName::Search)
+                                                    .label("Commands")
+                                                    .on_click(cx.listener(|this, _, win, cx| {
+                                                        this.open_command_palette(win, cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .justify_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .text_color(muted_fg)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(Kbd::label(k_open_label))
+                                                    .child("Open"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(Kbd::label(k_cmd_label))
+                                                    .child("Commands"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(Kbd::label(k_find_label))
+                                                    .child("Find"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(Kbd::label("B"))
+                                                    .child("Sidebar"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(Kbd::label("A"))
+                                                    .child("AI"),
+                                            ),
+                                    )
+                                    .when(!recents.is_empty(), |c| {
+                                        c.child(
+                                            v_flex()
+                                                .mt_2()
+                                                .w_full()
+                                                .p_2()
+                                                .rounded_md()
+                                                .bg(secondary_bg)
+                                                .border_1()
+                                                .border_color(border_color)
+                                                .gap_1()
+                                                .text_left()
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(muted_fg)
+                                                        .child("Recent Files"),
+                                                )
+                                                .children(recents.into_iter().take(6).enumerate().map(
+                                                    |(i, path)| {
+                                                        let label = path
+                                                            .file_name()
+                                                            .map(|n| n.to_string_lossy().into_owned())
+                                                            .unwrap_or_else(|| {
+                                                                path.display().to_string()
+                                                            });
+                                                        h_flex()
+                                                            .id(("empty-rec", i))
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .px_2()
+                                                            .py_1()
+                                                            .rounded_sm()
+                                                            .text_xs()
+                                                            .text_color(fg)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(accent_bg))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, win, cx| {
+                                                                    this.open_path_smart(
+                                                                        path.clone(),
+                                                                        win,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Icon::new(IconName::FileText)
+                                                                    .xsmall()
+                                                                    .text_color(muted_fg),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .overflow_hidden()
+                                                                    .child(label),
+                                                            )
+                                                    },
+                                                )),
+                                        )
+                                    }),
                             )
-                            .children(recents.into_iter().take(6).enumerate().map(|(i, path)| {
-                                let label = path
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| path.display().to_string());
-                                div()
-                                    .id(("empty-rec", i))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .text_xs()
-                                    .text_color(rgb(0xd4d4d8))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(0x2d2d36)))
-                                    .on_click(cx.listener(move |this, _, win, cx| {
-                                        this.open_path_smart(path.clone(), win, cx);
-                                    }))
-                                    .child(label)
-                            })),
-                    )
-                })
+                        }),
+                )
         } else {
             match layout {
                 LayoutMode::Single => {
@@ -3513,7 +3763,7 @@ impl Render for PdfViewerApp {
                                         .w(px(dw))
                                         .h(px(dh))
                                         .flex_none()
-                                        .bg(rgb(0x26262c))
+                                        .bg(placeholder_bg)
                                         .into_any_element()
                                 }
                             },
@@ -3524,8 +3774,6 @@ impl Render for PdfViewerApp {
 
         let status_left = if let Some(link) = &tab.hovered_link {
             link.clone()
-        } else if let Some(toast) = &self.status_toast {
-            toast.clone()
         } else if let Some(sel_text) = tab.selected_text() {
             format!(
                 "Selected {} chars (Cmd/Ctrl+C to copy)",
@@ -3537,29 +3785,27 @@ impl Render for PdfViewerApp {
             "Ready".into()
         };
 
-        let status_right = format!(
-            "{} · {}%{} · {}{}",
-            self.layout_mode.label(),
-            zoom_percent,
-            if is_tiled { " [Tiled]" } else { "" },
-            self.theme.label(),
-            if self.auto_reload {
-                " · Auto-Reload"
-            } else {
-                ""
-            },
-        );
-
-        let tab_headers: Vec<(usize, String, bool)> = self
+        let tab_headers: Vec<(usize, String)> = self
             .tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| (i, t.title(), i == self.active_tab))
+            .map(|(i, t)| (i, t.title()))
             .collect();
+        let tab_count = self.tabs.len();
 
         let recents_for_menu = self.session.recent_files.clone();
+        let has_recents = !recents_for_menu.is_empty();
+        let app_weak = cx.entity().downgrade();
+        let current_layout = self.layout_mode;
+        let current_cover = self.two_page_cover;
+        let current_theme = self.theme;
+        let theme_icon = match current_theme {
+            ReadingTheme::Light => IconName::Sun,
+            ReadingTheme::Sepia => IconName::Palette,
+            ReadingTheme::Dark => IconName::Moon,
+        };
 
-        div()
+        v_flex()
             .id("pdf-root")
             .relative()
             .key_context(key_ctx)
@@ -3604,21 +3850,23 @@ impl Render for PdfViewerApp {
             }))
             .on_action(cx.listener(|this, _: &RotateCw, _, cx| this.rotate(true, cx)))
             .on_action(cx.listener(|this, _: &RotateCcw, _, cx| this.rotate(false, cx)))
-            .on_action(cx.listener(|this, _: &CycleTheme, _, cx| this.cycle_theme(cx)))
+            .on_action(cx.listener(|this, _: &CycleTheme, win, cx| this.cycle_theme(win, cx)))
             .on_action(cx.listener(|this, _: &CycleLayout, win, cx| this.cycle_layout(win, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &ToggleAiPanel, _, cx| this.toggle_ai_panel(cx)))
+            .on_action(cx.listener(|this, _: &ToggleAiPanel, win, cx| {
+                this.toggle_ai_panel(win, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCommandPalette, win, cx| {
+                this.open_command_palette(win, cx);
+            }))
             .on_action(cx.listener(|this, _: &AiSummarize, _, cx| this.ai_summarize(cx)))
             .on_action(cx.listener(|this, _: &AiExplainPage, _, cx| this.ai_explain_page(cx)))
             .on_action(cx.listener(|this, _: &AiExplainSelection, _, cx| {
                 this.ai_explain_selection(cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSearch, _, cx| this.toggle_search(cx)))
-            .on_action(cx.listener(|this, _: &ToggleInfo, _, cx| {
-                if this.current_tab().doc.is_some() {
-                    this.show_info_modal = !this.show_info_modal;
-                    cx.notify();
-                }
+            .on_action(cx.listener(|this, _: &ToggleSearch, win, cx| this.toggle_search(win, cx)))
+            .on_action(cx.listener(|this, _: &ToggleInfo, win, cx| {
+                this.open_info_dialog(win, cx);
             }))
             .on_action(cx.listener(|this, _: &TogglePresentation, win, cx| {
                 this.toggle_presentation(win, cx);
@@ -3640,374 +3888,735 @@ impl Render for PdfViewerApp {
             .on_action(cx.listener(|this, _: &ExportSvg, win, cx| {
                 this.export_current_page(ExportFormat::Svg, win, cx);
             }))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy_selection(cx)))
-            .on_action(cx.listener(|this, _: &CopyPageText, _, cx| this.copy_page_text(cx)))
+            .on_action(cx.listener(|this, _: &CopySelection, win, cx| {
+                this.copy_selection(win, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyPageText, win, cx| {
+                this.copy_page_text(win, cx);
+            }))
             .on_drop(cx.listener(Self::handle_drop))
-            .flex()
-            .flex_col()
             .size_full()
             .bg(viewport_bg)
-            .text_color(rgb(0xf4f4f5))
-            // Tab Bar
+            .text_color(fg)
+            // Tab Bar (gpui-component TabBar with drag-to-reorder, overflow menu, and context menu)
             .when(!self.presentation_mode, |root| {
+                let app_for_ctx = app_weak.clone();
+                let app_for_reorder = app_weak.clone();
                 root.child(
-                    div()
-                        .w_full()
-                        .h(px(TAB_BAR_HEIGHT))
-                        .flex_none()
-                        .px_2()
-                        .bg(rgb(0x121216))
-                        .border_b_1()
-                        .border_color(rgb(0x27272f))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .children(tab_headers.into_iter().map(|(idx, title, is_active)| {
-                            div()
-                                .id(("tab", idx))
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_2p5()
-                                .py_1()
-                                .max_w(px(200.0))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(if is_active {
-                                    rgb(0x27272f)
-                                } else {
-                                    rgb(0x18181d)
-                                })
-                                .text_color(if is_active {
-                                    rgb(0xffffff)
-                                } else {
-                                    rgb(0xa1a1aa)
-                                })
-                                .hover(|s| s.bg(rgb(0x2c2c36)))
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    this.select_tab(idx, win, cx);
-                                }))
-                                .child(div().overflow_hidden().child(title))
-                                .child(
-                                    div()
-                                        .id(("tab-close", idx))
-                                        .px_1()
-                                        .rounded_sm()
-                                        .text_color(rgb(0x888894))
-                                        .hover(|s| s.bg(rgb(0x3f3f4a)).text_color(rgb(0xffffff)))
+                    TabBar::new("doc-tabs")
+                        .small()
+                        .menu(true)
+                        .max_width(px(220.0))
+                        .selected_index(self.active_tab)
+                        .on_click(cx.listener(|this, &idx, win, cx| {
+                            this.select_tab(idx, win, cx);
+                        }))
+                        .on_reorder(move |from, to, win, cx| {
+                            if let Some(app) = app_for_reorder.upgrade() {
+                                app.update(cx, |this, cx| {
+                                    this.reorder_tab(from, to, win, cx);
+                                });
+                            }
+                        })
+                        .context_menu(move |ix, menu, _, _| {
+                            let app_close = app_for_ctx.clone();
+                            let app_others = app_for_ctx.clone();
+                            let app_right = app_for_ctx.clone();
+                            let app_new = app_for_ctx.clone();
+                            menu.item(
+                                PopupMenuItem::new("Close Tab")
+                                    .icon(IconName::Close)
+                                    .on_click(move |_, win, cx| {
+                                        if let Some(app) = app_close.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.close_tab(ix, win, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Close Other Tabs")
+                                    .disabled(tab_count <= 1)
+                                    .on_click(move |_, win, cx| {
+                                        if let Some(app) = app_others.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.close_other_tabs(ix, win, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .item(
+                                PopupMenuItem::new("Close Tabs to the Right")
+                                    .disabled(ix + 1 >= tab_count)
+                                    .on_click(move |_, win, cx| {
+                                        if let Some(app) = app_right.upgrade() {
+                                            app.update(cx, |this, cx| {
+                                                this.close_tabs_to_right(ix, win, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("New Tab")
+                                    .icon(IconName::Plus)
+                                    .on_click(move |_, win, cx| {
+                                        if let Some(app) = app_new.upgrade() {
+                                            app.update(cx, |this, cx| this.new_tab(win, cx));
+                                        }
+                                    }),
+                            )
+                        })
+                        .children(tab_headers.into_iter().map(|(idx, title)| {
+                            Tab::new()
+                                .label(title)
+                                .suffix(
+                                    Button::new(("tab-close", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, win, cx| {
                                             cx.stop_propagation();
                                             this.close_tab(idx, win, cx);
-                                        }))
-                                        .child("×"),
+                                        })),
                                 )
                         }))
-                        .child(
-                            Button::new("new-tab", "+")
-                                .compact(true)
-                                .on_click(cx.listener(|this, _, win, cx| this.new_tab(win, cx))),
+                        .suffix(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .px_1()
+                                .child(
+                                    Button::new("new-tab")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Plus)
+                                        .tooltip("New Tab (Cmd/Ctrl+T)")
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.new_tab(win, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cmd-palette-btn")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::Search)
+                                        .tooltip("Command Palette (Cmd/Ctrl+K)")
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.open_command_palette(win, cx);
+                                        })),
+                                ),
                         ),
                 )
             })
-            // Toolbar
+            // Main Toolbar (gpui-component Toolbar + ToolbarGroup + ButtonGroup + DropdownMenu)
             .when(!self.presentation_mode, |root| {
+                let app_for_recent = app_weak.clone();
+                let app_for_layout = app_weak.clone();
+                let app_for_theme = app_weak.clone();
+                let app_for_export = app_weak.clone();
+
                 root.child(
                     div()
                         .w_full()
                         .h(px(TOOLBAR_HEIGHT))
                         .flex_none()
                         .px_2()
-                        .bg(rgb(0x18181c))
+                        .bg(title_bar_bg)
                         .border_b_1()
-                        .border_color(rgb(0x32323b))
+                        .border_color(border_color)
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_1()
-                        // Left group: Sidebar, Open, Recent, Back/Fwd
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("btn-sidebar", "Sidebar")
-                                        .compact(true)
-                                        .active(self.sidebar_open)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_sidebar(cx);
-                                        })),
-                                )
-                                .child(Button::new("btn-open", "Open").compact(true).on_click(
-                                    cx.listener(|this, _, win, cx| {
-                                        this.open_file_dialog(win, cx);
-                                    }),
-                                ))
-                                .child(
-                                    Button::new("btn-recent", "Recent")
-                                        .compact(true)
-                                        .disabled(self.session.recent_files.is_empty())
-                                        .active(self.show_recent_menu)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_recent_menu = !this.show_recent_menu;
-                                            this.show_export_menu = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("btn-back", "←")
-                                        .compact(true)
-                                        .disabled(!can_back)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.nav_back(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("btn-fwd", "→")
-                                        .compact(true)
-                                        .disabled(!can_forward)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.nav_forward(win, cx);
-                                        })),
-                                ),
-                        )
-                        // Center group: Page Navigation
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("prev", "<")
-                                        .compact(true)
-                                        .disabled(!can_prev)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.prev_page(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("page-indicator")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .text_xs()
-                                        .bg(if self.page_input.is_some() {
-                                            rgb(0x272730)
-                                        } else {
-                                            rgb(0x18181c)
-                                        })
-                                        .border_1()
-                                        .border_color(if self.page_input.is_some() {
-                                            rgb(0x60a5fa)
-                                        } else {
-                                            rgb(0x32323b)
-                                        })
-                                        .when(has_doc, |d| {
-                                            d.cursor_pointer()
-                                                .hover(|s| s.border_color(rgb(0x52525b)))
+                            Toolbar::new("main-toolbar")
+                                .small()
+                                .w_full()
+                                .justify_between()
+                                // Left group: Sidebar, Open, Recent, History
+                                .content(
+                                    ToolbarGroup::new("tb-left")
+                                        .label("Document")
+                                        .xsmall()
+                                        .child(
+                                            Button::new("btn-sidebar")
+                                                .ghost()
+                                                .icon(if self.sidebar_open {
+                                                    IconName::PanelLeftClose
+                                                } else {
+                                                    IconName::PanelLeftOpen
+                                                })
+                                                .selected(self.sidebar_open)
+                                                .tooltip("Toggle Sidebar (B)")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.page_input = Some(String::new());
-                                                    this.find_bar_open = false;
-                                                    cx.notify();
+                                                    this.toggle_sidebar(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("btn-open")
+                                                .ghost()
+                                                .icon(IconName::FolderOpen)
+                                                .label("Open")
+                                                .tooltip("Open PDF (Cmd/Ctrl+O)")
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.open_file_dialog(win, cx);
+                                                })),
+                                        )
+                                        .content(
+                                            Button::new("btn-recent")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Recent")
+                                                .dropdown_caret(true)
+                                                .disabled(!has_recents)
+                                                .tooltip("Recently opened PDFs")
+                                                .dropdown_menu(move |mut menu, _, _| {
+                                                    for path in &recents_for_menu {
+                                                        let label = path
+                                                            .file_name()
+                                                            .map(|n| {
+                                                                n.to_string_lossy().into_owned()
+                                                            })
+                                                            .unwrap_or_else(|| {
+                                                                path.display().to_string()
+                                                            });
+                                                        let p = path.clone();
+                                                        let app = app_for_recent.clone();
+                                                        menu = menu.item(
+                                                            PopupMenuItem::new(label)
+                                                                .icon(IconName::FileText)
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = app.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.open_path_smart(
+                                                                                p.clone(),
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        );
+                                                    }
+                                                    menu
+                                                }),
+                                        )
+                                        .content(Separator::vertical().h(px(16.0)))
+                                        .content(
+                                            ButtonGroup::new("nav-history-group")
+                                                .xsmall()
+                                                .ghost()
+                                                .child(
+                                                    Button::new("btn-back")
+                                                        .icon(IconName::ArrowLeft)
+                                                        .tooltip("Navigate Back")
+                                                        .disabled(!can_back)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.nav_back(win, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("btn-fwd")
+                                                        .icon(IconName::ArrowRight)
+                                                        .tooltip("Navigate Forward")
+                                                        .disabled(!can_forward)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.nav_forward(win, cx);
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                                // Center group: Page Navigation + Inline Jump Input
+                                .content(
+                                    ToolbarGroup::new("tb-pages")
+                                        .label("Page Navigation")
+                                        .xsmall()
+                                        .child(
+                                            Button::new("prev")
+                                                .ghost()
+                                                .icon(IconName::ChevronLeft)
+                                                .tooltip("Previous Page")
+                                                .disabled(!can_prev)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.prev_page(win, cx);
+                                                })),
+                                        )
+                                        .content(if self.page_jump_editing {
+                                            h_flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div().w(px(64.0)).child(
+                                                        Input::new(&self.page_jump_input).xsmall(),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(format!("/ {page_count}")),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            Button::new("page-indicator")
+                                                .xsmall()
+                                                .outline()
+                                                .label(format!(
+                                                    "{current_page_display} / {page_count}"
+                                                ))
+                                                .disabled(!has_doc)
+                                                .tooltip("Click to jump to page")
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.start_page_jump(win, cx);
                                                 }))
+                                                .into_any_element()
                                         })
-                                        .child(page_indicator_label),
+                                        .child(
+                                            Button::new("next")
+                                                .ghost()
+                                                .icon(IconName::ChevronRight)
+                                                .tooltip("Next Page")
+                                                .disabled(!can_next)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.next_page(win, cx);
+                                                })),
+                                        ),
                                 )
-                                .child(
-                                    Button::new("next", ">")
-                                        .compact(true)
-                                        .disabled(!can_next)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.next_page(win, cx);
-                                        })),
-                                ),
-                        )
-                        // Right group: Zoom, Layout, Rotate, Theme, Search, Info, Export, Present
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("zoom-minus", "-")
-                                        .compact(true)
-                                        .disabled(!can_zoom_out)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.zoom_out(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("zoom-pct", format!("{zoom_percent}%"))
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.set_zoom_mode(ZoomMode::Custom(1.0), win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("zoom-plus", "+")
-                                        .compact(true)
-                                        .disabled(!can_zoom_in)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.zoom_in(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("zoom-fit", "Fit")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(has_doc && is_fit_page)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.set_zoom_mode(ZoomMode::FitPage, win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("zoom-width", "Width")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(has_doc && is_fit_width)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.set_zoom_mode(ZoomMode::FitWidth, win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("layout-btn", self.layout_mode.label())
-                                        .compact(true)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.cycle_layout(win, cx);
-                                        })),
-                                )
-                                .when(self.layout_mode == LayoutMode::TwoPage, |d| {
-                                    d.child(
-                                        Button::new("cover-btn", "Cover")
-                                            .compact(true)
-                                            .active(self.two_page_cover)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.two_page_cover = !this.two_page_cover;
-                                                this.persist_session();
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("rot-cw", "⟳")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.rotate(true, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("theme-btn", self.theme.label())
-                                        .compact(true)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cycle_theme(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("search-btn", "Find")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(self.find_bar_open)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_search(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("info-btn", "Info")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(self.show_info_modal)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_info_modal = !this.show_info_modal;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("export-btn", "Export")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(self.show_export_menu)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_export_menu = !this.show_export_menu;
-                                            this.show_recent_menu = false;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("reload-btn", "Watch")
-                                        .compact(true)
-                                        .active(self.auto_reload)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.auto_reload = !this.auto_reload;
-                                            this.persist_session();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("mode-btn", tab.render_mode.label())
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .active(has_doc && is_svg)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let t = this.current_tab_mut();
-                                            t.render_mode = t.render_mode.toggled();
-                                            t.last_requested_keys.clear();
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("present-btn", "Present")
-                                        .compact(true)
-                                        .disabled(!has_doc)
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.toggle_presentation(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("ai-btn", "AI")
-                                        .compact(true)
-                                        .active(self.ai_panel_open)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_ai_panel(cx);
-                                        })),
+                                // Right group: Zoom, Layout, Theme, Rotate, Find, Info, Export, View options, AI
+                                .content(
+                                    ToolbarGroup::new("tb-right")
+                                        .label("View and Tools")
+                                        .xsmall()
+                                        .content(
+                                            ButtonGroup::new("zoom-group")
+                                                .xsmall()
+                                                .outline()
+                                                .compact()
+                                                .child(
+                                                    Button::new("zoom-minus")
+                                                        .icon(IconName::Minus)
+                                                        .tooltip("Zoom Out (-)")
+                                                        .disabled(!can_zoom_out)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.zoom_out(win, cx);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("zoom-pct")
+                                                        .label(format!("{zoom_percent}%"))
+                                                        .tooltip("Reset Zoom to 100% (0)")
+                                                        .disabled(!has_doc)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.set_zoom_mode(
+                                                                ZoomMode::Custom(1.0),
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("zoom-plus")
+                                                        .icon(IconName::Plus)
+                                                        .tooltip("Zoom In (+)")
+                                                        .disabled(!can_zoom_in)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.zoom_in(win, cx);
+                                                        })),
+                                                ),
+                                        )
+                                        .content(
+                                            ButtonGroup::new("fit-group")
+                                                .xsmall()
+                                                .outline()
+                                                .compact()
+                                                .child(
+                                                    Button::new("zoom-fit")
+                                                        .icon(IconName::Maximize)
+                                                        .tooltip("Fit Page (F)")
+                                                        .disabled(!has_doc)
+                                                        .selected(has_doc && is_fit_page)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.set_zoom_mode(
+                                                                ZoomMode::FitPage,
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("zoom-width")
+                                                        .icon(IconName::Frame)
+                                                        .tooltip("Fit Width (W)")
+                                                        .disabled(!has_doc)
+                                                        .selected(has_doc && is_fit_width)
+                                                        .on_click(cx.listener(|this, _, win, cx| {
+                                                            this.set_zoom_mode(
+                                                                ZoomMode::FitWidth,
+                                                                win,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                        .content(
+                                            Button::new("layout-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::LayoutDashboard)
+                                                .label(current_layout.label())
+                                                .dropdown_caret(true)
+                                                .tooltip("Page Layout (L)")
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopRight,
+                                                    move |menu, _, _| {
+                                                        let a1 = app_for_layout.clone();
+                                                        let a2 = app_for_layout.clone();
+                                                        let a3 = app_for_layout.clone();
+                                                        let a4 = app_for_layout.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new("Single Page")
+                                                                .checked(
+                                                                    current_layout
+                                                                        == LayoutMode::Single,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a1.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_layout_mode(
+                                                                                LayoutMode::Single,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Continuous Scroll")
+                                                                .checked(
+                                                                    current_layout
+                                                                        == LayoutMode::Continuous,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a2.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_layout_mode(
+                                                                                LayoutMode::Continuous,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Two-Page Spread")
+                                                                .checked(
+                                                                    current_layout
+                                                                        == LayoutMode::TwoPage,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a3.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_layout_mode(
+                                                                                LayoutMode::TwoPage,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new("Show Cover Page Alone")
+                                                                .checked(current_cover)
+                                                                .disabled(
+                                                                    current_layout
+                                                                        != LayoutMode::TwoPage,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    if let Some(a) = a4.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.two_page_cover =
+                                                                                !this.two_page_cover;
+                                                                            this.persist_session();
+                                                                            cx.notify();
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("rot-cw")
+                                                .ghost()
+                                                .icon(IconName::RotateCw)
+                                                .tooltip("Rotate Clockwise (R)")
+                                                .disabled(!has_doc)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.rotate(true, cx);
+                                                })),
+                                        )
+                                        .content(
+                                            Button::new("theme-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(theme_icon)
+                                                .dropdown_caret(true)
+                                                .tooltip(format!(
+                                                    "Reading Theme: {} (T)",
+                                                    current_theme.label()
+                                                ))
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopRight,
+                                                    move |menu, _, _| {
+                                                        let a1 = app_for_theme.clone();
+                                                        let a2 = app_for_theme.clone();
+                                                        let a3 = app_for_theme.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new("Light")
+                                                                .icon(IconName::Sun)
+                                                                .checked(
+                                                                    current_theme
+                                                                        == ReadingTheme::Light,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a1.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_reading_theme(
+                                                                                ReadingTheme::Light,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Sepia")
+                                                                .icon(IconName::Palette)
+                                                                .checked(
+                                                                    current_theme
+                                                                        == ReadingTheme::Sepia,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a2.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_reading_theme(
+                                                                                ReadingTheme::Sepia,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Dark")
+                                                                .icon(IconName::Moon)
+                                                                .checked(
+                                                                    current_theme
+                                                                        == ReadingTheme::Dark,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a3.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_reading_theme(
+                                                                                ReadingTheme::Dark,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .content(Separator::vertical().h(px(16.0)))
+                                        .child(
+                                            Button::new("search-btn")
+                                                .ghost()
+                                                .icon(IconName::Search)
+                                                .tooltip("Find in Document (Cmd/Ctrl+F)")
+                                                .disabled(!has_doc)
+                                                .selected(self.find_bar_open)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.toggle_search(win, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("info-btn")
+                                                .ghost()
+                                                .icon(IconName::Info)
+                                                .tooltip("Document Information (I)")
+                                                .disabled(!has_doc)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.open_info_dialog(win, cx);
+                                                })),
+                                        )
+                                        .content(
+                                            Button::new("export-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::ExternalLink)
+                                                .dropdown_caret(true)
+                                                .disabled(!has_doc)
+                                                .tooltip("Export & Copy")
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopRight,
+                                                    move |menu, _, _| {
+                                                        let a_png = app_for_export.clone();
+                                                        let a_svg = app_for_export.clone();
+                                                        let a_page = app_for_export.clone();
+                                                        let a_sel = app_for_export.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new(
+                                                                "Export Page as PNG (2x)",
+                                                            )
+                                                            .icon(IconName::ExternalLink)
+                                                            .on_click(move |_, win, cx| {
+                                                                if let Some(a) = a_png.upgrade() {
+                                                                    a.update(cx, |this, cx| {
+                                                                        this.export_current_page(
+                                                                            ExportFormat::Png,
+                                                                            win,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                "Export Page as SVG",
+                                                            )
+                                                            .icon(IconName::FileText)
+                                                            .on_click(move |_, win, cx| {
+                                                                if let Some(a) = a_svg.upgrade() {
+                                                                    a.update(cx, |this, cx| {
+                                                                        this.export_current_page(
+                                                                            ExportFormat::Svg,
+                                                                            win,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new("Copy Page Text")
+                                                                .icon(IconName::Copy)
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a_page.upgrade()
+                                                                    {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.copy_page_text(
+                                                                                win, cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Copy Selection")
+                                                                .icon(IconName::Copy)
+                                                                .disabled(!has_selection)
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a_sel.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.copy_selection(
+                                                                                win, cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new("reload-btn")
+                                                .ghost()
+                                                .icon(IconName::RefreshCw)
+                                                .tooltip("Toggle Auto-Reload on File Change")
+                                                .selected(self.auto_reload)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.auto_reload = !this.auto_reload;
+                                                    this.persist_session();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("mode-btn")
+                                                .ghost()
+                                                .label(tab.render_mode.label())
+                                                .tooltip("Toggle Raster / SVG Renderer (M)")
+                                                .disabled(!has_doc)
+                                                .selected(has_doc && is_svg)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let t = this.current_tab_mut();
+                                                    t.render_mode = t.render_mode.toggled();
+                                                    t.last_requested_keys.clear();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("present-btn")
+                                                .ghost()
+                                                .icon(IconName::Play)
+                                                .tooltip("Presentation Mode (Cmd/Ctrl+Shift+F)")
+                                                .disabled(!has_doc)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.toggle_presentation(win, cx);
+                                                })),
+                                        )
+                                        .content(Separator::vertical().h(px(16.0)))
+                                        .child(
+                                            Button::new("ai-btn")
+                                                .ghost()
+                                                .icon(IconName::Bot)
+                                                .label("AI")
+                                                .selected(self.ai_panel_open)
+                                                .tooltip("Toggle AI Assistant (A)")
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.toggle_ai_panel(win, cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
             })
-            // Find Bar
+            // Find Bar (with real gpui-component Input + ButtonGroup)
             .when(self.find_bar_open && !self.presentation_mode, |root| {
                 root.child(
-                    div()
+                    h_flex()
                         .w_full()
                         .h(px(FIND_BAR_HEIGHT))
                         .flex_none()
                         .px_3()
-                        .bg(rgb(0x1e1e24))
+                        .bg(secondary_bg)
                         .border_b_1()
-                        .border_color(rgb(0x32323b))
-                        .flex()
+                        .border_color(border_color)
                         .items_center()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(0x9ca3af)).child("Find:"))
                         .child(
-                            div()
-                                .w(px(260.0))
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(rgb(0x131318))
-                                .border_1()
-                                .border_color(rgb(0x60a5fa))
-                                .text_xs()
-                                .child(format!("{}|", self.search_query)),
+                            div().w(px(280.0)).child(
+                                Input::new(&self.search_input)
+                                    .xsmall()
+                                    .cleanable(true)
+                                    .prefix(Icon::new(IconName::Search).xsmall()),
+                            ),
                         )
                         .child(
-                            Button::new("find-case", "Aa")
-                                .compact(true)
-                                .active(self.search_case_sensitive)
+                            Button::new("find-case")
+                                .xsmall()
+                                .outline()
+                                .icon(IconName::CaseSensitive)
+                                .tooltip("Match Case")
+                                .selected(self.search_case_sensitive)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.search_case_sensitive = !this.search_case_sensitive;
                                     let q = this.search_query.clone();
@@ -4017,220 +4626,152 @@ impl Render for PdfViewerApp {
                                 })),
                         )
                         .child(
-                            Button::new("find-prev", "↑")
-                                .compact(true)
-                                .disabled(tab.search_matches.is_empty())
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.step_search_match(false, win, cx);
-                                })),
+                            ButtonGroup::new("find-nav-group")
+                                .xsmall()
+                                .outline()
+                                .compact()
+                                .child(
+                                    Button::new("find-prev")
+                                        .icon(IconName::ChevronUp)
+                                        .tooltip("Previous Match (Shift+Enter)")
+                                        .disabled(tab.search_matches.is_empty())
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.step_search_match(false, win, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("find-next")
+                                        .icon(IconName::ChevronDown)
+                                        .tooltip("Next Match (Enter)")
+                                        .disabled(tab.search_matches.is_empty())
+                                        .on_click(cx.listener(|this, _, win, cx| {
+                                            this.step_search_match(true, win, cx);
+                                        })),
+                                ),
                         )
-                        .child(
-                            Button::new("find-next", "↓")
-                                .compact(true)
-                                .disabled(tab.search_matches.is_empty())
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.step_search_match(true, win, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0xa1a1aa))
-                                .child(match_counter),
-                        )
+                        .when(!match_counter.is_empty(), |d| {
+                            d.child(Tag::secondary().xsmall().child(match_counter))
+                        })
                         .when_some(indexing_note, |d, note| {
-                            d.child(div().text_xs().text_color(rgb(0x71717a)).child(note))
+                            d.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child(Spinner::new().xsmall())
+                                    .child(note),
+                            )
                         })
                         .child(div().flex_1())
                         .child(
-                            Button::new("find-sidebar", "Show All")
-                                .compact(true)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.select_sidebar_tab(SidebarTab::Search, cx);
+                            Button::new("find-sidebar")
+                                .xsmall()
+                                .ghost()
+                                .label("Show All")
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.select_sidebar_tab(SidebarTab::Search, win, cx);
                                 })),
                         )
                         .child(
-                            Button::new("find-close", "×")
-                                .compact(true)
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            Button::new("find-close")
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Close Find Bar (Esc)")
+                                .on_click(cx.listener(|this, _, win, cx| {
                                     this.find_bar_open = false;
+                                    win.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 })),
                         ),
                 )
             })
-            // Error banner
+            // Document Error Banner (gpui-component Alert)
             .when_some(tab.error.clone(), |root, err| {
                 root.child(
-                    div()
-                        .w_full()
-                        .flex_none()
-                        .px_4()
-                        .py_1p5()
-                        .bg(rgb(0x7f1d1d))
-                        .text_xs()
-                        .text_color(rgb(0xfecaca))
-                        .child(err),
-                )
-            })
-            // Body: Sidebar + Scrollable Viewport
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .min_h_0()
-                    .flex()
-                    .when(self.sidebar_open && !self.presentation_mode, |body| {
-                        body.child(self.render_sidebar(cx))
-                    })
-                    .child(
-                        div()
-                            .id("pdf-viewport")
-                            .flex_1()
-                            .h_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_scroll()
-                            .track_scroll(&self.current_tab().scroll_handle)
-                            .on_pinch(cx.listener(Self::handle_pinch))
-                            .on_scroll(cx.listener(Self::handle_scroll))
-                            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
-                            .on_mouse_move(cx.listener(Self::handle_mouse_move))
-                            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-                            .child(viewport_content),
-                    )
-                    .when(self.ai_panel_open && !self.presentation_mode, |body| {
-                        body.child(self.render_ai_panel(cx))
-                    }),
-            )
-            // Status Bar
-            .when(!self.presentation_mode, |root| {
-                root.child(
-                    div()
-                        .w_full()
-                        .h(px(STATUS_BAR_HEIGHT))
-                        .flex_none()
-                        .px_3()
-                        .bg(rgb(0x141418))
-                        .border_t_1()
-                        .border_color(rgb(0x27272f))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(rgb(0x9ca3af))
-                        .child(div().overflow_hidden().child(status_left))
-                        .child(div().flex_none().child(status_right)),
-                )
-            })
-            // Recent Files Dropdown
-            .when(self.show_recent_menu && !self.presentation_mode, |root| {
-                root.child(
-                    div()
-                        .id("recent-menu")
-                        .absolute()
-                        .left(px(110.0))
-                        .top(px(TAB_BAR_HEIGHT + TOOLBAR_HEIGHT))
-                        .w(px(320.0))
-                        .p_1()
-                        .rounded_md()
-                        .bg(rgb(0x1f1f25))
-                        .border_1()
-                        .border_color(rgb(0x3f3f4a))
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
-                        .children(recents_for_menu.into_iter().enumerate().map(|(i, path)| {
-                            let label = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path.display().to_string());
-                            div()
-                                .id(("recent-item", i))
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x2f2f3a)))
-                                .on_click(cx.listener(move |this, _, win, cx| {
-                                    this.open_path_smart(path.clone(), win, cx);
-                                }))
-                                .child(label)
+                    Alert::error("doc-error", err)
+                        .banner()
+                        .small()
+                        .on_close(cx.listener(|this, _, _, cx| {
+                            this.current_tab_mut().error = None;
+                            cx.notify();
                         })),
                 )
             })
-            // Export Dropdown
-            .when(self.show_export_menu && !self.presentation_mode, |root| {
-                root.child(
-                    div()
-                        .id("export-menu")
-                        .absolute()
-                        .right(px(110.0))
-                        .top(px(TAB_BAR_HEIGHT + TOOLBAR_HEIGHT))
-                        .w(px(190.0))
-                        .p_1()
-                        .rounded_md()
-                        .bg(rgb(0x1f1f25))
-                        .border_1()
-                        .border_color(rgb(0x3f3f4a))
-                        .shadow_lg()
-                        .flex()
-                        .flex_col()
+            // Body: Resizable 3-Pane Layout (Sidebar | PDF Viewport | AI Panel)
+            .child(
+                div().flex_1().w_full().min_h_0().child(
+                    h_resizable("workspace-split")
+                        .with_state(&self.workspace_split)
                         .child(
-                            div()
-                                .id("exp-png")
-                                .px_2()
-                                .py_1p5()
-                                .rounded_sm()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x2f2f3a)))
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.export_current_page(ExportFormat::Png, win, cx);
-                                }))
-                                .child("Export Page as PNG (2x)"),
+                            resizable_panel()
+                                .visible(self.sidebar_open && !self.presentation_mode)
+                                .size(px(SIDEBAR_WIDTH))
+                                .size_range(px(180.0)..px(520.0))
+                                .fixed()
+                                .flex_none()
+                                .child(self.render_sidebar(cx)),
                         )
                         .child(
-                            div()
-                                .id("exp-svg")
-                                .px_2()
-                                .py_1p5()
-                                .rounded_sm()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x2f2f3a)))
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.export_current_page(ExportFormat::Svg, win, cx);
-                                }))
-                                .child("Export Page as SVG"),
+                            resizable_panel().child(
+                                div()
+                                    .id("pdf-viewport")
+                                    .size_full()
+                                    .overflow_scroll()
+                                    .track_scroll(&self.current_tab().scroll_handle)
+                                    .on_pinch(cx.listener(Self::handle_pinch))
+                                    .on_scroll(cx.listener(Self::handle_scroll))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(Self::handle_mouse_down),
+                                    )
+                                    .on_mouse_move(cx.listener(Self::handle_mouse_move))
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(Self::handle_mouse_up),
+                                    )
+                                    .child(viewport_content),
+                            ),
                         )
                         .child(
-                            div()
-                                .id("exp-copy-text")
-                                .px_2()
-                                .py_1p5()
-                                .rounded_sm()
-                                .text_xs()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(0x2f2f3a)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_export_menu = false;
-                                    this.copy_page_text(cx);
-                                }))
-                                .child("Copy Page Text"),
+                            resizable_panel()
+                                .visible(self.ai_panel_open && !self.presentation_mode)
+                                .size(px(AI_PANEL_WIDTH))
+                                .size_range(px(280.0)..px(680.0))
+                                .fixed()
+                                .flex_none()
+                                .child(self.render_ai_panel(cx)),
                         ),
+                ),
+            )
+            // Status Bar (gpui-component StatusBar)
+            .when(!self.presentation_mode, |root| {
+                root.child(
+                    StatusBar::new()
+                        .h(px(STATUS_BAR_HEIGHT))
+                        .flex_none()
+                        .left(div().overflow_hidden().child(status_left))
+                        .right(self.layout_mode.label())
+                        .right(format!("{zoom_percent}%"))
+                        .when(is_tiled, |bar| {
+                            bar.right(Tag::secondary().xsmall().child("Tiled"))
+                        })
+                        .right(self.theme.label())
+                        .when(self.auto_reload, |bar| {
+                            bar.right(Tag::secondary().xsmall().child("Auto-Reload"))
+                        }),
                 )
             })
-            // Info Modal
-            .when(self.show_info_modal, |root| {
-                root.child(self.render_info_modal(cx))
-            })
-            // Password Prompt Modal
-            .when(self.current_tab().password_prompt.is_some(), |root| {
-                root.child(self.render_password_modal(cx))
-            })
     }
+}
+
+fn apply_reading_theme_to_ui(theme: ReadingTheme, window: Option<&mut Window>, cx: &mut App) {
+    let mode = match theme {
+        ReadingTheme::Dark => ThemeMode::Dark,
+        ReadingTheme::Light | ReadingTheme::Sepia => ThemeMode::Light,
+    };
+    Theme::change(mode, window, cx);
 }
 
 async fn prompt_for_file() -> Option<PathBuf> {
@@ -4374,6 +4915,10 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-shift-a", ToggleAiPanel, None),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-shift-a", ToggleAiPanel, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-k", ToggleCommandPalette, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-k", ToggleCommandPalette, None),
         KeyBinding::new(k_present, TogglePresentation, None),
         KeyBinding::new(k_export, ExportPng, None),
         KeyBinding::new(k_back, NavBack, Some("PdfViewer")),
@@ -4472,6 +5017,8 @@ fn register_menus(cx: &mut App) {
             MenuItem::action("Find…", ToggleSearch),
         ]),
         Menu::new("View").items([
+            MenuItem::action("Command Palette…", ToggleCommandPalette),
+            MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle AI Assistant", ToggleAiPanel),
             MenuItem::separator(),
@@ -4632,7 +5179,10 @@ fn open_main_window(cli_files: Vec<PathBuf>, open_url_rx: OpenUrlReceiver, cx: &
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         },
-        move |window, cx| cx.new(|cx| PdfViewerApp::new(cli_files, open_url_rx, window, cx)),
+        move |window, cx| {
+            let view = cx.new(|cx| PdfViewerApp::new(cli_files, open_url_rx, window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        },
     )
     .detach_and_log_err(cx);
 }
@@ -4641,10 +5191,12 @@ fn create_application() -> Application {
     #[cfg(target_os = "macos")]
     {
         Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new(false)))
+            .with_assets(gpui_kit_assets::Assets)
     }
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     {
         Application::with_platform(gpui_platform_linux::current_platform(false))
+            .with_assets(gpui_kit_assets::Assets)
     }
     #[cfg(target_os = "windows")]
     {
@@ -4652,6 +5204,7 @@ fn create_application() -> Application {
             gpui_platform_windows::WindowsPlatform::new(false)
                 .expect("failed to initialize Windows platform"),
         ))
+        .with_assets(gpui_kit_assets::Assets)
     }
 }
 
@@ -4685,6 +5238,7 @@ fn main() -> anyhow::Result<()> {
     });
 
     app.run(move |cx: &mut App| {
+        gpui_component::init(cx);
         register_keybindings(cx);
         register_menus(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
