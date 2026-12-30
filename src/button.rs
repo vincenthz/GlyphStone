@@ -8,6 +8,7 @@ pub struct Button {
     label: SharedString,
     disabled: bool,
     active: bool,
+    compact: bool,
     on_click: Option<ClickHandler>,
 }
 
@@ -18,6 +19,7 @@ impl Button {
             label: label.into(),
             disabled: false,
             active: false,
+            compact: false,
             on_click: None,
         }
     }
@@ -29,6 +31,11 @@ impl Button {
 
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    pub fn compact(mut self, compact: bool) -> Self {
+        self.compact = compact;
         self
     }
 
@@ -44,21 +51,21 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let (bg, border, text_color, hover_bg) = if self.disabled {
-            (rgb(0x2a2a2e), rgb(0x3a3a40), rgb(0x6e6e77), rgb(0x2a2a2e))
+            (rgb(0x232328), rgb(0x323238), rgb(0x63636e), rgb(0x232328))
         } else if self.active {
             (rgb(0x2563eb), rgb(0x60a5fa), rgb(0xffffff), rgb(0x3b82f6))
         } else {
-            (rgb(0x1f1f23), rgb(0x52525b), rgb(0xf4f4f5), rgb(0x32323a))
+            (rgb(0x222227), rgb(0x45454f), rgb(0xf4f4f5), rgb(0x33333c))
         };
 
         div()
             .id(self.id)
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
-            .text_sm()
-            .px_3()
-            .py_1()
+            .when(self.compact, |d| d.text_xs().px_2().py_1())
+            .when(!self.compact, |d| d.text_sm().px_2p5().py_1())
             .rounded_md()
             .border_1()
             .border_color(border)
