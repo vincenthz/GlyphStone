@@ -16,6 +16,7 @@ use biv::model::Model;
 use biv::sampler::{Sampler, SamplerConfig};
 use biv::tokenizer::Tokenizer;
 use memmap2::Mmap;
+use serde::{Deserialize, Serialize};
 
 use crate::pdf_meta::OutlineItem;
 
@@ -27,7 +28,7 @@ const DEFAULT_MAX_GEN_TOKENS: usize = 4096;
 const MAP_CHUNK_GEN_TOKENS: usize = 1024;
 const FOLLOWUP_HEADROOM_TOKENS: usize = 2048;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContextScope {
     Selection,
     CurrentPage,

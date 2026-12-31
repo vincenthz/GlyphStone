@@ -1,5 +1,6 @@
 mod ai_worker;
 mod pdf_meta;
+mod pdf_store;
 mod pdf_text;
 mod read_pdf;
 mod session;
@@ -53,6 +54,7 @@ use gpui_component::{
     Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
 };
 use pdf_meta::{LinkTarget, OutlineItem, format_file_size};
+use pdf_store::{PdfRecord, StoredAiMessage, load_pdf_record, now_unix_secs, record_file_path};
 use read_pdf::{
     ExportFormat, ExportRequest, PdfWorker, ReadingTheme, RenderMode, RenderedPage, WorkerEvent,
 };
@@ -93,6 +95,8 @@ actions!(
         CycleTheme,
         CycleLayout,
         ToggleSidebar,
+        ToggleNotes,
+        ToggleBookmark,
         ToggleAiPanel,
         ToggleCommandPalette,
         AiSummarize,
@@ -123,16 +127,6 @@ enum AiModelStatus {
     },
 }
 
-#[derive(Clone, Debug)]
-struct AiMessage {
-    is_user: bool,
-    label: String,
-    thinking: String,
-    answer: String,
-    status: String,
-    show_thinking: bool,
-}
-
 struct PdfViewerApp {
     focus_handle: FocusHandle,
     tabs: Vec<TabState>,
@@ -146,11 +140,15 @@ struct PdfViewerApp {
     sidebar_open: bool,
     sidebar_tab: SidebarTab,
     find_bar_open: bool,
-    search_query: String,
-    search_case_sensitive: bool,
     search_input: Entity<InputState>,
+    syncing_search_input: bool,
     page_jump_editing: bool,
     page_jump_input: Entity<InputState>,
+    // Notes composer (persisted per-PDF via Blake2b-256 record)
+    note_input: Entity<TextareaState>,
+    note_pin_to_page: bool,
+    note_quote_draft: Option<String>,
+    editing_note_id: Option<u64>,
     presentation_mode: bool,
     workspace_split: Entity<ResizableState>,
     _reload_task: Task<()>,
@@ -164,16 +162,12 @@ struct PdfViewerApp {
     ai_model_input: Entity<InputState>,
     ai_prompt_input: Entity<TextareaState>,
     ai_discovered_models: Vec<DiscoveredModel>,
-    ai_scope: ContextScope,
     ai_thinking: bool,
     ai_use_cpu: bool,
-    ai_messages: Vec<AiMessage>,
     ai_generating: bool,
     ai_next_turn_id: u64,
     ai_active_turn_id: u64,
-    ai_chat_has_context: bool,
-    ai_context_used: usize,
-    ai_session_context: usize,
+    ai_active_tab_id: u64,
     ai_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -224,6 +218,11 @@ impl PdfViewerApp {
                 .auto_grow(1, 5)
                 .submit_on_enter(true)
         });
+        let note_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Write a note about this page or document…")
+                .auto_grow(2, 5)
+        });
         let workspace_split = cx.new(|_| ResizableState::default());
 
         let mut subscriptions = Vec::new();
@@ -232,12 +231,17 @@ impl PdfViewerApp {
             window,
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    if this.syncing_search_input {
+                        return;
+                    }
                     let q = state.read(cx).value().to_string();
-                    this.search_query = q.clone();
-                    let cs = this.search_case_sensitive;
                     let tab = this.current_tab_mut();
+                    tab.search_query = q.clone();
+                    let cs = tab.search_case_sensitive;
                     tab.recompute_search(&q, cs);
-                    if let Some(first_hit) = tab.search_matches.first().map(|m| m.page_index) {
+                    let first_hit = tab.search_matches.first().map(|m| m.page_index);
+                    this.save_current_tab_record();
+                    if let Some(first_hit) = first_hit {
                         this.current_tab_mut().active_match = 0;
                         this.jump_to_page(first_hit, false, window, cx);
                     } else {
@@ -245,6 +249,11 @@ impl PdfViewerApp {
                     }
                 }
                 InputEvent::PressEnter { shift, .. } => {
+                    let q = state.read(cx).value().to_string();
+                    if let Some(record) = &mut this.current_tab_mut().record {
+                        record.push_recent_search(&q);
+                    }
+                    this.save_current_tab_record();
                     this.step_search_match(!*shift, window, cx);
                 }
                 _ => {}
@@ -355,11 +364,14 @@ impl PdfViewerApp {
             sidebar_open: false,
             sidebar_tab: SidebarTab::Contents,
             find_bar_open: false,
-            search_query: String::new(),
-            search_case_sensitive: false,
             search_input,
+            syncing_search_input: false,
             page_jump_editing: false,
             page_jump_input,
+            note_input,
+            note_pin_to_page: true,
+            note_quote_draft: None,
+            editing_note_id: None,
             presentation_mode: false,
             workspace_split,
             _reload_task: reload_task,
@@ -372,16 +384,12 @@ impl PdfViewerApp {
             ai_model_input,
             ai_prompt_input,
             ai_discovered_models,
-            ai_scope: ContextScope::CurrentDoc,
             ai_thinking,
             ai_use_cpu,
-            ai_messages: Vec::new(),
             ai_generating: false,
             ai_next_turn_id: 1,
             ai_active_turn_id: 0,
-            ai_chat_has_context: false,
-            ai_context_used: 0,
-            ai_session_context: 0,
+            ai_active_tab_id: 0,
             ai_error: None,
             _subscriptions: subscriptions,
         };
@@ -433,6 +441,185 @@ impl PdfViewerApp {
         &mut self.tabs[self.active_tab]
     }
 
+    fn active_ai_model_name(&self) -> Option<String> {
+        match &self.ai_model_status {
+            AiModelStatus::Loaded { name, .. } => Some(name.clone()),
+            _ => {
+                let spec = self.ai_model_spec.trim();
+                if spec.is_empty() {
+                    None
+                } else {
+                    Some(spec.to_string())
+                }
+            }
+        }
+    }
+
+    fn save_tab_record(&mut self, tab_idx: usize) {
+        if tab_idx >= self.tabs.len() {
+            return;
+        }
+        let model = self.active_ai_model_name();
+        self.tabs[tab_idx].save_record(model.as_deref());
+    }
+
+    fn save_current_tab_record(&mut self) {
+        let idx = self.active_tab;
+        self.save_tab_record(idx);
+    }
+
+    fn sync_search_input_from_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.current_tab().search_query.clone();
+        self.syncing_search_input = true;
+        self.search_input.update(cx, |input, cx| {
+            if input.value().as_ref() != query.as_str() {
+                input.set_value(query, window, cx);
+            }
+        });
+        self.syncing_search_input = false;
+    }
+
+    fn apply_search_query(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cs = self.current_tab().search_case_sensitive;
+        let first_hit = {
+            let tab = self.current_tab_mut();
+            tab.search_query = query.clone();
+            tab.ensure_text_extraction_requested();
+            tab.recompute_search(&query, cs);
+            if let Some(record) = &mut tab.record {
+                record.push_recent_search(&query);
+            }
+            tab.search_matches.first().map(|m| m.page_index)
+        };
+        self.sync_search_input_from_tab(window, cx);
+        self.save_current_tab_record();
+        if let Some(first_hit) = first_hit {
+            self.current_tab_mut().active_match = 0;
+            self.jump_to_page(first_hit, false, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn toggle_bookmark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.current_tab().page_index;
+        let label = format!("Page {}", page + 1);
+        let Some(record) = &mut self.current_tab_mut().record else {
+            return;
+        };
+        let added = record.toggle_bookmark(page, label);
+        self.save_current_tab_record();
+        window.push_notification(
+            Notification::info(if added {
+                format!("Bookmarked page {}", page + 1)
+            } else {
+                format!("Removed bookmark on page {}", page + 1)
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn toggle_notes_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open && self.sidebar_tab == SidebarTab::Notes {
+            self.sidebar_open = false;
+            cx.notify();
+        } else {
+            self.select_sidebar_tab(SidebarTab::Notes, window, cx);
+        }
+    }
+
+    fn quote_selection_for_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel) = self.current_tab().selected_text() {
+            self.note_quote_draft = Some(sel);
+            self.note_pin_to_page = true;
+            self.sidebar_open = true;
+            self.sidebar_tab = SidebarTab::Notes;
+            self.note_input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn submit_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let body = self.note_input.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let page = if self.note_pin_to_page {
+            Some(self.current_tab().page_index)
+        } else {
+            None
+        };
+        let quote = self.note_quote_draft.take();
+        let editing = self.editing_note_id.take();
+
+        if let Some(record) = &mut self.current_tab_mut().record {
+            if let Some(id) = editing {
+                record.update_note(id, body);
+            } else {
+                record.add_note(page, quote, body);
+            }
+        } else {
+            return;
+        }
+        self.note_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        self.save_current_tab_record();
+        window.push_notification(
+            Notification::success(if editing.is_some() {
+                "Note updated"
+            } else {
+                "Note saved"
+            }),
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn start_edit_note(
+        &mut self,
+        note_id: u64,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editing_note_id = Some(note_id);
+        self.note_quote_draft = None;
+        self.note_input.update(cx, |input, cx| {
+            input.set_value(body, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_edit_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        self.note_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    fn delete_note(&mut self, note_id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing_note_id == Some(note_id) {
+            self.cancel_edit_note(window, cx);
+        }
+        if let Some(record) = &mut self.current_tab_mut().record
+            && record.delete_note(note_id)
+        {
+            self.save_current_tab_record();
+            window.push_notification(Notification::info("Note deleted"), cx);
+            cx.notify();
+        }
+    }
+
     fn create_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
@@ -457,6 +644,9 @@ impl PdfViewerApp {
         let idx = self.create_tab(window, cx);
         self.active_tab = idx;
         self.page_jump_editing = false;
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        self.sync_search_input_from_tab(window, cx);
         self.update_window_title(window);
         cx.notify();
     }
@@ -465,6 +655,7 @@ impl PdfViewerApp {
         if idx >= self.tabs.len() {
             return;
         }
+        self.save_tab_record(idx);
         self.tabs[idx].clear_all_images(window);
         self.tabs[idx].clear_thumbnails(window);
         self.tabs.remove(idx);
@@ -475,6 +666,9 @@ impl PdfViewerApp {
             self.active_tab = self.tabs.len() - 1;
         }
         self.page_jump_editing = false;
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        self.sync_search_input_from_tab(window, cx);
         self.persist_session();
         self.update_window_title(window);
         cx.notify();
@@ -486,6 +680,7 @@ impl PdfViewerApp {
         }
         for i in (0..self.tabs.len()).rev() {
             if i != keep_idx {
+                self.save_tab_record(i);
                 self.tabs[i].clear_all_images(window);
                 self.tabs[i].clear_thumbnails(window);
                 self.tabs.remove(i);
@@ -493,6 +688,9 @@ impl PdfViewerApp {
         }
         self.active_tab = 0;
         self.page_jump_editing = false;
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        self.sync_search_input_from_tab(window, cx);
         self.persist_session();
         self.update_window_title(window);
         cx.notify();
@@ -503,6 +701,7 @@ impl PdfViewerApp {
             return;
         }
         for i in (idx + 1..self.tabs.len()).rev() {
+            self.save_tab_record(i);
             self.tabs[i].clear_all_images(window);
             self.tabs[i].clear_thumbnails(window);
             self.tabs.remove(i);
@@ -511,6 +710,9 @@ impl PdfViewerApp {
             self.active_tab = self.tabs.len() - 1;
         }
         self.page_jump_editing = false;
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        self.sync_search_input_from_tab(window, cx);
         self.persist_session();
         self.update_window_title(window);
         cx.notify();
@@ -538,17 +740,21 @@ impl PdfViewerApp {
         if idx >= self.tabs.len() || idx == self.active_tab {
             return;
         }
+        self.save_current_tab_record();
         self.active_tab = idx;
         self.page_jump_editing = false;
-        if self.ai_scope != ContextScope::AllDocs {
-            self.ai_chat_has_context = false;
+        self.editing_note_id = None;
+        self.note_quote_draft = None;
+        if self.current_tab().ai_scope != ContextScope::AllDocs {
+            self.current_tab_mut().ai_chat_has_context = false;
         }
-        if self.find_bar_open && !self.search_query.is_empty() {
-            let query = self.search_query.clone();
-            let cs = self.search_case_sensitive;
+        self.sync_search_input_from_tab(window, cx);
+        let q = self.current_tab().search_query.clone();
+        let cs = self.current_tab().search_case_sensitive;
+        if !q.is_empty() {
             let tab = self.current_tab_mut();
             tab.ensure_text_extraction_requested();
-            tab.recompute_search(&query, cs);
+            tab.recompute_search(&q, cs);
         }
         self.persist_session();
         self.update_window_title(window);
@@ -722,6 +928,7 @@ impl PdfViewerApp {
             WorkerEvent::Loaded {
                 doc_id,
                 path,
+                blake2b256,
                 page_sizes,
                 metadata,
                 outline,
@@ -750,6 +957,7 @@ impl PdfViewerApp {
 
                 if page_sizes.is_empty() {
                     self.tabs[tab_idx].doc = None;
+                    self.tabs[tab_idx].record = None;
                     self.tabs[tab_idx].error =
                         Some(format!("{} contains no pages.", path.display()));
                     if tab_idx == self.active_tab {
@@ -760,12 +968,34 @@ impl PdfViewerApp {
                 }
 
                 let page_count = page_sizes.len();
+                let existing_record = load_pdf_record(&blake2b256);
+                let restored_from_store = existing_record.is_some();
+
+                let record = if keep_state {
+                    if let Some(mut existing) = existing_record {
+                        existing.record_open(&path, (*metadata).clone());
+                        existing
+                    } else if let Some(mut prev_rec) = self.tabs[tab_idx].record.take() {
+                        // Carry forward notes, bookmarks, AI content, and progress across auto-reload edits.
+                        prev_rec.blake2b256 = blake2b256.clone();
+                        prev_rec.record_open(&path, (*metadata).clone());
+                        prev_rec
+                    } else {
+                        PdfRecord::new(blake2b256.clone(), &path, (*metadata).clone())
+                    }
+                } else if let Some(mut existing) = existing_record {
+                    existing.record_open(&path, (*metadata).clone());
+                    existing
+                } else {
+                    PdfRecord::new(blake2b256.clone(), &path, (*metadata).clone())
+                };
+
                 let target_page = if keep_state {
                     prev_page.min(page_count - 1)
                 } else if let Some(restored) = restore_page {
                     restored.min(page_count - 1)
                 } else {
-                    0
+                    record.current_page.min(page_count - 1)
                 };
 
                 self.tabs[tab_idx].page_index = target_page;
@@ -774,7 +1004,20 @@ impl PdfViewerApp {
                     self.tabs[tab_idx]
                         .scroll_handle
                         .set_offset(Point::default());
-                    self.tabs[tab_idx].collapsed_outlines.clear();
+                    if restore_page.is_none() && restored_from_store {
+                        self.tabs[tab_idx].zoom_mode = record.zoom_mode;
+                        self.tabs[tab_idx].rotation = record.rotation;
+                        self.tabs[tab_idx].render_mode = record.render_mode;
+                    }
+                    self.tabs[tab_idx].collapsed_outlines =
+                        record.collapsed_outlines.iter().cloned().collect();
+                    self.tabs[tab_idx].search_query = record.search_query.clone();
+                    self.tabs[tab_idx].search_case_sensitive = record.search_case_sensitive;
+                    self.tabs[tab_idx].ai_messages = record.ai_messages.clone();
+                    self.tabs[tab_idx].ai_scope = record.ai_scope;
+                    self.tabs[tab_idx].ai_chat_has_context = false;
+                    self.tabs[tab_idx].ai_context_used = 0;
+                    self.tabs[tab_idx].ai_session_context = 0;
                 }
 
                 let stamp = FileStamp::read(&path);
@@ -782,6 +1025,7 @@ impl PdfViewerApp {
                 self.tabs[tab_idx].doc = Some(DocumentState {
                     id: doc_id,
                     path,
+                    blake2b256,
                     page_sizes,
                     metadata: *metadata,
                     outline,
@@ -791,19 +1035,50 @@ impl PdfViewerApp {
                     file_stamp: stamp,
                     password: prev_password,
                 });
+                let restored_notes = record.notes.len();
+                let restored_ai = record.ai_messages.len();
+                let restored_bookmarks = record.bookmarks.len();
+                self.tabs[tab_idx].record = Some(record);
                 self.tabs[tab_idx].error = None;
                 self.tabs[tab_idx].ensure_text_extraction_requested();
                 if self.sidebar_open && self.sidebar_tab == SidebarTab::Thumbnails {
                     self.tabs[tab_idx].ensure_thumbnails_requested();
                 }
 
+                self.save_tab_record(tab_idx);
+
                 if tab_idx == self.active_tab {
+                    self.sync_search_input_from_tab(window, cx);
                     self.update_window_title(window);
                     let (avail_w, avail_h) = self.available_viewport(window, cx);
                     let layout = self.layout_mode;
                     let theme = self.theme;
                     let cover = self.two_page_cover;
                     self.tabs[tab_idx].sync_renders(window, avail_w, avail_h, layout, theme, cover);
+
+                    if restored_from_store
+                        && !keep_state
+                        && restore_page.is_none()
+                        && (target_page > 0
+                            || restored_notes > 0
+                            || restored_bookmarks > 0
+                            || restored_ai > 0)
+                    {
+                        let mut parts = vec![format!("page {}", target_page + 1)];
+                        if restored_notes > 0 {
+                            parts.push(format!("{restored_notes} notes"));
+                        }
+                        if restored_bookmarks > 0 {
+                            parts.push(format!("{restored_bookmarks} bookmarks"));
+                        }
+                        if restored_ai > 0 {
+                            parts.push(format!("{} AI messages", restored_ai));
+                        }
+                        window.push_notification(
+                            Notification::info(format!("Restored {}", parts.join(" · "))),
+                            cx,
+                        );
+                    }
                 }
                 self.persist_session();
                 cx.notify();
@@ -901,9 +1176,9 @@ impl PdfViewerApp {
                     }
                     doc.text_pages[page_index] = Some(text);
                 }
-                if !self.search_query.is_empty() {
-                    let q = self.search_query.clone();
-                    let cs = self.search_case_sensitive;
+                let q = self.tabs[tab_idx].search_query.clone();
+                if !q.is_empty() {
+                    let cs = self.tabs[tab_idx].search_case_sensitive;
                     self.tabs[tab_idx].recompute_search(&q, cs);
                     if tab_idx == self.active_tab {
                         cx.notify();
@@ -979,9 +1254,11 @@ impl PdfViewerApp {
         });
         self.ai_error = None;
         self.ai_generating = false;
-        self.ai_chat_has_context = false;
-        self.ai_context_used = 0;
-        self.ai_session_context = 0;
+        for tab in &mut self.tabs {
+            tab.ai_chat_has_context = false;
+            tab.ai_context_used = 0;
+            tab.ai_session_context = 0;
+        }
         self.persist_session();
         self.ai_worker.load_model(trimmed, self.ai_use_cpu);
         cx.notify();
@@ -1007,12 +1284,14 @@ impl PdfViewerApp {
 
     fn reset_ai_chat(&mut self, cx: &mut Context<Self>) {
         self.ai_worker.reset_chat();
-        self.ai_messages.clear();
+        let tab = self.current_tab_mut();
+        tab.ai_messages.clear();
+        tab.ai_chat_has_context = false;
+        tab.ai_context_used = 0;
+        tab.ai_session_context = 0;
         self.ai_generating = false;
-        self.ai_chat_has_context = false;
-        self.ai_context_used = 0;
-        self.ai_session_context = 0;
         self.ai_error = None;
+        self.save_current_tab_record();
         cx.notify();
     }
 
@@ -1078,7 +1357,7 @@ impl PdfViewerApp {
             self.current_tab_mut().ensure_text_extraction_requested();
         }
 
-        let needs_context = force_new_context || !self.ai_chat_has_context;
+        let needs_context = force_new_context || !self.current_tab().ai_chat_has_context;
         let sections = if needs_context {
             let (active_doc, all_docs) = self.collect_doc_sources();
             match build_scope_sections(scope, active_doc.as_ref(), &all_docs) {
@@ -1093,35 +1372,42 @@ impl PdfViewerApp {
             None
         };
 
-        if force_new_context {
-            self.ai_messages.clear();
-            self.ai_context_used = 0;
-            self.ai_session_context = 0;
-        }
-
         let turn_id = self.ai_next_turn_id;
         self.ai_next_turn_id += 1;
         self.ai_active_turn_id = turn_id;
+        self.ai_active_tab_id = self.current_tab().id;
         self.ai_generating = true;
-        self.ai_chat_has_context = true;
         self.ai_error = None;
 
-        self.ai_messages.push(AiMessage {
-            is_user: true,
-            label: display_label,
-            thinking: String::new(),
-            answer: String::new(),
-            status: String::new(),
-            show_thinking: false,
-        });
-        self.ai_messages.push(AiMessage {
-            is_user: false,
-            label: "biv".into(),
-            thinking: String::new(),
-            answer: String::new(),
-            status: "Preparing context…".into(),
-            show_thinking: false,
-        });
+        let now = now_unix_secs();
+        {
+            let tab = self.current_tab_mut();
+            if force_new_context {
+                tab.ai_context_used = 0;
+                tab.ai_session_context = 0;
+            }
+            tab.ai_scope = scope;
+            tab.ai_chat_has_context = true;
+            tab.ai_messages.push(StoredAiMessage {
+                is_user: true,
+                label: display_label,
+                thinking: String::new(),
+                answer: String::new(),
+                status: String::new(),
+                show_thinking: false,
+                created_at_unix: now,
+            });
+            tab.ai_messages.push(StoredAiMessage {
+                is_user: false,
+                label: "biv".into(),
+                thinking: String::new(),
+                answer: String::new(),
+                status: "Preparing context…".into(),
+                show_thinking: false,
+                created_at_unix: now,
+            });
+        }
+        self.save_current_tab_record();
 
         self.ai_worker.run_turn(TurnRequest {
             turn_id,
@@ -1135,12 +1421,13 @@ impl PdfViewerApp {
 
     fn ai_summarize(&mut self, cx: &mut Context<Self>) {
         self.ai_panel_open = true;
-        let scope = if self.ai_scope == ContextScope::Selection
+        let tab_scope = self.current_tab().ai_scope;
+        let scope = if tab_scope == ContextScope::Selection
             && self.current_tab().selected_text().is_none()
         {
             ContextScope::CurrentDoc
         } else {
-            self.ai_scope
+            tab_scope
         };
         let label = format!("Summarize ({})", scope.label());
         let prompt = match scope {
@@ -1194,13 +1481,19 @@ impl PdfViewerApp {
         self.ai_prompt_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
-        let scope = self.ai_scope;
+        let scope = self.current_tab().ai_scope;
         let kind = if q.to_ascii_lowercase().contains("summar") {
             AiTaskKind::Summarize
         } else {
             AiTaskKind::ExplainOrAsk
         };
         self.send_ai_request(scope, kind, q.clone(), q, false, cx);
+    }
+
+    fn ai_target_tab_idx(&self) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.id == self.ai_active_tab_id)
     }
 
     fn handle_ai_event(&mut self, event: AiEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1242,14 +1535,17 @@ impl PdfViewerApp {
             AiEvent::ModelUnloaded => {
                 self.ai_model_status = AiModelStatus::Unloaded;
                 self.ai_generating = false;
-                self.ai_chat_has_context = false;
-                self.ai_context_used = 0;
-                self.ai_session_context = 0;
+                for tab in &mut self.tabs {
+                    tab.ai_chat_has_context = false;
+                    tab.ai_context_used = 0;
+                    tab.ai_session_context = 0;
+                }
                 cx.notify();
             }
             AiEvent::Progress { turn_id, status } => {
                 if turn_id == self.ai_active_turn_id
-                    && let Some(msg) = self.ai_messages.last_mut()
+                    && let Some(idx) = self.ai_target_tab_idx()
+                    && let Some(msg) = self.tabs[idx].ai_messages.last_mut()
                 {
                     msg.status = status;
                     cx.notify();
@@ -1257,7 +1553,8 @@ impl PdfViewerApp {
             }
             AiEvent::PromptDone { turn_id } => {
                 if turn_id == self.ai_active_turn_id
-                    && let Some(msg) = self.ai_messages.last_mut()
+                    && let Some(idx) = self.ai_target_tab_idx()
+                    && let Some(msg) = self.tabs[idx].ai_messages.last_mut()
                 {
                     msg.status = "Generating…".into();
                     cx.notify();
@@ -1265,7 +1562,8 @@ impl PdfViewerApp {
             }
             AiEvent::ThinkingDelta { turn_id, text } => {
                 if turn_id == self.ai_active_turn_id
-                    && let Some(msg) = self.ai_messages.last_mut()
+                    && let Some(idx) = self.ai_target_tab_idx()
+                    && let Some(msg) = self.tabs[idx].ai_messages.last_mut()
                 {
                     msg.thinking.push_str(&text);
                     msg.status = "Thinking…".into();
@@ -1274,7 +1572,8 @@ impl PdfViewerApp {
             }
             AiEvent::ThinkingDone { turn_id } => {
                 if turn_id == self.ai_active_turn_id
-                    && let Some(msg) = self.ai_messages.last_mut()
+                    && let Some(idx) = self.ai_target_tab_idx()
+                    && let Some(msg) = self.tabs[idx].ai_messages.last_mut()
                 {
                     msg.status = "Answering…".into();
                     cx.notify();
@@ -1282,7 +1581,8 @@ impl PdfViewerApp {
             }
             AiEvent::AnswerDelta { turn_id, text } => {
                 if turn_id == self.ai_active_turn_id
-                    && let Some(msg) = self.ai_messages.last_mut()
+                    && let Some(idx) = self.ai_target_tab_idx()
+                    && let Some(msg) = self.tabs[idx].ai_messages.last_mut()
                 {
                     msg.answer.push_str(&text);
                     cx.notify();
@@ -1296,10 +1596,13 @@ impl PdfViewerApp {
             } => {
                 if turn_id == self.ai_active_turn_id {
                     self.ai_generating = false;
-                    self.ai_context_used = n_past;
-                    self.ai_session_context = session_context;
-                    if let Some(msg) = self.ai_messages.last_mut() {
-                        msg.status = stats_summary;
+                    if let Some(idx) = self.ai_target_tab_idx() {
+                        self.tabs[idx].ai_context_used = n_past;
+                        self.tabs[idx].ai_session_context = session_context;
+                        if let Some(msg) = self.tabs[idx].ai_messages.last_mut() {
+                            msg.status = stats_summary;
+                        }
+                        self.save_tab_record(idx);
                     }
                     cx.notify();
                 }
@@ -1308,10 +1611,13 @@ impl PdfViewerApp {
                 if turn_id == self.ai_active_turn_id {
                     self.ai_generating = false;
                     self.ai_error = Some(error.clone());
-                    if let Some(msg) = self.ai_messages.last_mut()
-                        && msg.answer.is_empty()
-                    {
-                        msg.status = error;
+                    if let Some(idx) = self.ai_target_tab_idx() {
+                        if let Some(msg) = self.tabs[idx].ai_messages.last_mut()
+                            && msg.answer.is_empty()
+                        {
+                            msg.status = error;
+                        }
+                        self.save_tab_record(idx);
                     }
                     cx.notify();
                 }
@@ -1417,6 +1723,7 @@ impl PdfViewerApp {
             tab.scroll_handle.set_offset(Point::default());
         }
 
+        self.save_current_tab_record();
         self.persist_session();
         cx.notify();
     }
@@ -1508,6 +1815,7 @@ impl PdfViewerApp {
             tab.scroll_handle
                 .set_offset(point(px(-new_scroll_x), px(-new_scroll_y)));
         }
+        self.save_current_tab_record();
         self.persist_session();
         cx.notify();
     }
@@ -1550,6 +1858,7 @@ impl PdfViewerApp {
             self.jump_to_page(page, false, window, cx);
             return;
         }
+        self.save_current_tab_record();
         self.persist_session();
         cx.notify();
     }
@@ -1566,6 +1875,7 @@ impl PdfViewerApp {
         };
         tab.selection = None;
         tab.last_requested_keys.clear();
+        self.save_current_tab_record();
         self.persist_session();
         cx.notify();
     }
@@ -1637,8 +1947,9 @@ impl PdfViewerApp {
         self.find_bar_open = !self.find_bar_open;
         if self.find_bar_open {
             self.page_jump_editing = false;
-            let q = self.search_query.clone();
-            let cs = self.search_case_sensitive;
+            self.sync_search_input_from_tab(window, cx);
+            let q = self.current_tab().search_query.clone();
+            let cs = self.current_tab().search_case_sensitive;
             let tab = self.current_tab_mut();
             tab.ensure_text_extraction_requested();
             tab.recompute_search(&q, cs);
@@ -1963,16 +2274,51 @@ impl PdfViewerApp {
     }
 
     fn open_info_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(doc) = &self.current_tab().doc else {
+        let tab = self.current_tab();
+        let Some(doc) = &tab.doc else {
             return;
         };
         let meta = doc.metadata.clone();
+        let hash = doc.blake2b256.clone();
+        let record_path = record_file_path(&hash)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".into());
+        let progress_summary = tab
+            .record
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "{} / {} pages ({:.0}%) · furthest p. {} · opened {}×",
+                    r.pages_visited.len(),
+                    doc.page_count(),
+                    r.progress_percent(),
+                    r.max_page_reached + 1,
+                    r.open_count
+                )
+            })
+            .unwrap_or_else(|| "—".into());
+        let stored_counts = tab
+            .record
+            .as_ref()
+            .map(|r| {
+                format!(
+                    "{} notes · {} bookmarks · {} AI messages",
+                    r.notes.len(),
+                    r.bookmarks.len(),
+                    r.ai_messages.len()
+                )
+            })
+            .unwrap_or_else(|| "—".into());
         let cur_size = doc
-            .raw_page_size(self.current_tab().page_index)
+            .raw_page_size(tab.page_index)
             .map(|(w, h)| format!("{w:.0} × {h:.0} pt ({:.1} × {:.1} in)", w / 72.0, h / 72.0))
             .unwrap_or_else(|| "—".into());
         let rows: Vec<(&'static str, String)> = vec![
             ("File", doc.path.display().to_string()),
+            ("BLAKE2b-256", hash.clone()),
+            ("Reading Progress", progress_summary),
+            ("Saved Data", stored_counts),
+            ("Record File", record_path),
             ("Title", meta.title.unwrap_or_else(|| "—".into())),
             ("Author", meta.author.unwrap_or_else(|| "—".into())),
             ("Subject", meta.subject.unwrap_or_else(|| "—".into())),
@@ -1990,6 +2336,7 @@ impl PdfViewerApp {
         ];
 
         window.open_dialog(cx, move |dialog, _, _| {
+            let hash_for_copy = hash.clone();
             let list = DescriptionList::horizontal()
                 .columns(1)
                 .label_width(px(140.0))
@@ -2001,17 +2348,33 @@ impl PdfViewerApp {
 
             dialog
                 .title("Document Information")
-                .width(px(560.0))
+                .width(px(620.0))
                 .child(list)
                 .footer(
-                    DialogFooter::new().child(
-                        Button::new("info-close")
-                            .primary()
-                            .label("Done")
-                            .on_click(|_, window, cx| {
-                                window.close_dialog(cx);
-                            }),
-                    ),
+                    DialogFooter::new()
+                        .child(
+                            Button::new("info-copy-hash")
+                                .outline()
+                                .icon(IconName::Copy)
+                                .label("Copy BLAKE2b-256")
+                                .on_click(move |_, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        hash_for_copy.clone(),
+                                    ));
+                                    window.push_notification(
+                                        Notification::success("Copied BLAKE2b-256 hash"),
+                                        cx,
+                                    );
+                                }),
+                        )
+                        .child(
+                            Button::new("info-close")
+                                .primary()
+                                .label("Done")
+                                .on_click(|_, window, cx| {
+                                    window.close_dialog(cx);
+                                }),
+                        ),
                 )
         });
     }
@@ -2205,6 +2568,20 @@ impl PdfViewerApp {
                         )
                         .item(
                             CommandItem::new()
+                                .label("Notes & Bookmarks")
+                                .icon(IconName::BookOpen)
+                                .disabled(!has_doc)
+                                .action(Box::new(ToggleNotes)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Bookmark Current Page")
+                                .icon(IconName::Star)
+                                .disabled(!has_doc)
+                                .action(Box::new(ToggleBookmark)),
+                        )
+                        .item(
+                            CommandItem::new()
                                 .label("Fit Page")
                                 .icon(IconName::Maximize)
                                 .disabled(!has_doc)
@@ -2313,24 +2690,27 @@ impl PdfViewerApp {
                                 // View & Navigation
                                 (1, 0) => this.toggle_search(window, cx),
                                 (1, 1) => this.toggle_sidebar(cx),
-                                (1, 2) => this.set_zoom_mode(ZoomMode::FitPage, window, cx),
-                                (1, 3) => this.set_zoom_mode(ZoomMode::FitWidth, window, cx),
-                                (1, 4) => this.set_zoom_mode(ZoomMode::Custom(1.0), window, cx),
-                                (1, 5) => this.cycle_layout(window, cx),
-                                (1, 6) => this.cycle_theme(window, cx),
-                                (1, 7) => this.rotate(true, cx),
-                                (1, 8) => {
+                                (1, 2) => this.toggle_notes_sidebar(window, cx),
+                                (1, 3) => this.toggle_bookmark(window, cx),
+                                (1, 4) => this.set_zoom_mode(ZoomMode::FitPage, window, cx),
+                                (1, 5) => this.set_zoom_mode(ZoomMode::FitWidth, window, cx),
+                                (1, 6) => this.set_zoom_mode(ZoomMode::Custom(1.0), window, cx),
+                                (1, 7) => this.cycle_layout(window, cx),
+                                (1, 8) => this.cycle_theme(window, cx),
+                                (1, 9) => this.rotate(true, cx),
+                                (1, 10) => {
                                     this.auto_reload = !this.auto_reload;
                                     this.persist_session();
                                     cx.notify();
                                 }
-                                (1, 9) => {
+                                (1, 11) => {
                                     let tab = this.current_tab_mut();
                                     tab.render_mode = tab.render_mode.toggled();
                                     tab.last_requested_keys.clear();
+                                    this.save_current_tab_record();
                                     cx.notify();
                                 }
-                                (1, 10) => this.toggle_presentation(window, cx),
+                                (1, 12) => this.toggle_presentation(window, cx),
                                 // AI
                                 (2, 0) => this.toggle_ai_panel(window, cx),
                                 (2, 1) => this.ai_summarize(cx),
@@ -2399,7 +2779,7 @@ impl PdfViewerApp {
         };
 
         // Search highlight rects on this page
-        let search_overlays: Vec<([f32; 4], bool)> = if !self.search_query.is_empty() {
+        let search_overlays: Vec<([f32; 4], bool)> = if !tab.search_query.is_empty() {
             tab.search_matches
                 .iter()
                 .enumerate()
@@ -2557,6 +2937,13 @@ impl PdfViewerApp {
             SidebarTab::Contents => 0,
             SidebarTab::Thumbnails => 1,
             SidebarTab::Search => 2,
+            SidebarTab::Notes => 3,
+        };
+        let notes_count = tab.record.as_ref().map_or(0, |r| r.notes.len());
+        let notes_label = if notes_count > 0 {
+            format!("Notes ({notes_count})")
+        } else {
+            "Notes".into()
         };
 
         v_flex()
@@ -2578,13 +2965,15 @@ impl PdfViewerApp {
                                 let target = match ix {
                                     0 => SidebarTab::Contents,
                                     1 => SidebarTab::Thumbnails,
-                                    _ => SidebarTab::Search,
+                                    2 => SidebarTab::Search,
+                                    _ => SidebarTab::Notes,
                                 };
                                 this.select_sidebar_tab(target, window, cx);
                             }))
-                            .child(Tab::new().label("Contents"))
+                            .child(Tab::new().label("TOC"))
                             .child(Tab::new().label("Pages"))
-                            .child(Tab::new().label("Search")),
+                            .child(Tab::new().label("Search"))
+                            .child(Tab::new().label(notes_label)),
                     ),
             )
             // Sidebar body with native-styled overlay scrollbar
@@ -2650,6 +3039,7 @@ impl PdfViewerApp {
                                                                 if !set.remove(&key_for_row) {
                                                                     set.insert(key_for_row.clone());
                                                                 }
+                                                                this.save_current_tab_record();
                                                                 cx.notify();
                                                             }
                                                         },
@@ -2677,6 +3067,7 @@ impl PdfViewerApp {
                                                                         key_for_toggle.clone(),
                                                                     );
                                                                 }
+                                                                this.save_current_tab_record();
                                                                 cx.notify();
                                                             },
                                                         ))
@@ -2767,7 +3158,7 @@ impl PdfViewerApp {
                             }
                         }
                         SidebarTab::Search => {
-                            if self.search_query.trim().is_empty() {
+                            if tab.search_query.trim().is_empty() {
                                 div()
                                     .p_3()
                                     .text_xs()
@@ -2813,18 +3204,396 @@ impl PdfViewerApp {
                                 )
                             }
                         }
+                        SidebarTab::Notes => {
+                            let has_doc = tab.doc.is_some();
+                            let has_selection = tab.selected_text().is_some();
+                            let is_bookmarked = tab
+                                .record
+                                .as_ref()
+                                .is_some_and(|r| r.is_bookmarked(current_page));
+                            let bookmarks = tab
+                                .record
+                                .as_ref()
+                                .map(|r| r.bookmarks.clone())
+                                .unwrap_or_default();
+                            let notes = tab
+                                .record
+                                .as_ref()
+                                .map(|r| r.notes.clone())
+                                .unwrap_or_default();
+                            let note_has_text = !self.note_input.read(cx).value().trim().is_empty();
+                            let editing_id = self.editing_note_id;
+                            let quote_draft = self.note_quote_draft.clone();
+
+                            if !has_doc {
+                                div()
+                                    .p_3()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Open a PDF to add notes and bookmarks.")
+                            } else {
+                                v_flex()
+                                    .gap_3()
+                                    // Bookmarks section
+                                    .child(
+                                        v_flex()
+                                            .gap_1p5()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(secondary_bg)
+                                            .border_1()
+                                            .border_color(border_color)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(muted_fg)
+                                                            .child(format!(
+                                                                "Bookmarks ({})",
+                                                                bookmarks.len()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("sb-bm-toggle")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .icon(if is_bookmarked {
+                                                                IconName::StarFill
+                                                            } else {
+                                                                IconName::Star
+                                                            })
+                                                            .label(if is_bookmarked {
+                                                                "Bookmarked"
+                                                            } else {
+                                                                "Bookmark Page"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                |this, _, win, cx| {
+                                                                    this.toggle_bookmark(win, cx);
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                            .when(!bookmarks.is_empty(), |box_div| {
+                                                box_div.child(
+                                                    h_flex().flex_wrap().gap_1().children(
+                                                        bookmarks.into_iter().map(|bm| {
+                                                            let p = bm.page_index;
+                                                            let is_cur = p == current_page;
+                                                            Button::new(("bm-jump", p))
+                                                                .xsmall()
+                                                                .compact()
+                                                                .outline()
+                                                                .selected(is_cur)
+                                                                .label(format!("p. {}", p + 1))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, win, cx| {
+                                                                        this.jump_to_page(
+                                                                            p, true, win, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                        }),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                    // Note composer
+                                    .child(
+                                        v_flex()
+                                            .gap_1p5()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(secondary_bg)
+                                            .border_1()
+                                            .border_color(border_color)
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(fg)
+                                                            .child(if editing_id.is_some() {
+                                                                "Edit Note"
+                                                            } else {
+                                                                "Add Note"
+                                                            }),
+                                                    )
+                                                    .when(editing_id.is_none(), |h| {
+                                                        h.child(
+                                                            ButtonGroup::new("note-scope-grp")
+                                                                .xsmall()
+                                                                .compact()
+                                                                .outline()
+                                                                .child(
+                                                                    Button::new("note-pin-page")
+                                                                        .label(format!(
+                                                                            "Page {}",
+                                                                            current_page + 1
+                                                                        ))
+                                                                        .selected(
+                                                                            self.note_pin_to_page,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.note_pin_to_page = true;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    Button::new("note-pin-doc")
+                                                                        .label("Doc")
+                                                                        .selected(
+                                                                            !self.note_pin_to_page,
+                                                                        )
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, _, cx| {
+                                                                                this.note_pin_to_page = false;
+                                                                                cx.notify();
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(quote_draft, |box_div, q| {
+                                                box_div.child(
+                                                    h_flex()
+                                                        .items_start()
+                                                        .gap_1()
+                                                        .p_1p5()
+                                                        .rounded_sm()
+                                                        .border_l_2()
+                                                        .border_color(primary)
+                                                        .bg(accent_bg)
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .text_color(muted_fg)
+                                                                .child(q),
+                                                        )
+                                                        .child(
+                                                            Button::new("note-clear-quote")
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .icon(IconName::Close)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.note_quote_draft =
+                                                                            None;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                            })
+                                            .child(Textarea::new(&self.note_input).xsmall())
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("note-quote-sel")
+                                                            .xsmall()
+                                                            .ghost()
+                                                            .label("Quote Sel")
+                                                            .disabled(
+                                                                !has_selection
+                                                                    || editing_id.is_some(),
+                                                            )
+                                                            .tooltip(
+                                                                "Attach selected PDF text as quote",
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, win, cx| {
+                                                                    this.quote_selection_for_note(
+                                                                        win, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .when(editing_id.is_some(), |h| {
+                                                                h.child(
+                                                                    Button::new("note-cancel")
+                                                                        .xsmall()
+                                                                        .ghost()
+                                                                        .label("Cancel")
+                                                                        .on_click(cx.listener(
+                                                                            |this, _, win, cx| {
+                                                                                this.cancel_edit_note(
+                                                                                    win, cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                Button::new("note-save")
+                                                                    .xsmall()
+                                                                    .primary()
+                                                                    .label(if editing_id.is_some() {
+                                                                        "Update"
+                                                                    } else {
+                                                                        "Save"
+                                                                    })
+                                                                    .disabled(!note_has_text)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, win, cx| {
+                                                                            this.submit_note(
+                                                                                win, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            ),
+                                    )
+                                    // Saved notes list
+                                    .when(notes.is_empty(), |box_div| {
+                                        box_div.child(
+                                            div()
+                                                .px_2()
+                                                .text_xs()
+                                                .text_color(muted_fg)
+                                                .child(
+                                                    "No notes saved for this PDF yet. Notes are stored automatically by BLAKE2b-256 hash.",
+                                                ),
+                                        )
+                                    })
+                                    .children(notes.into_iter().map(|note| {
+                                        let note_id = note.id;
+                                        let note_body_for_edit = note.body.clone();
+                                        let note_page = note.page_index;
+                                        let is_editing = editing_id == Some(note_id);
+                                        v_flex()
+                                            .id(("pdf-note", note_id))
+                                            .gap_1p5()
+                                            .p_2()
+                                            .rounded_md()
+                                            .bg(secondary_bg)
+                                            .border_1()
+                                            .border_color(if is_editing {
+                                                primary
+                                            } else {
+                                                border_color
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_1()
+                                                    .child(if let Some(p) = note_page {
+                                                        Button::new(("note-jump", note_id))
+                                                            .xsmall()
+                                                            .compact()
+                                                            .outline()
+                                                            .label(format!("Page {}", p + 1))
+                                                            .tooltip("Jump to page")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, win, cx| {
+                                                                    this.jump_to_page(
+                                                                        p, true, win, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .into_any_element()
+                                                    } else {
+                                                        Tag::secondary()
+                                                            .xsmall()
+                                                            .child("Document")
+                                                            .into_any_element()
+                                                    })
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                Button::new(("note-edit", note_id))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .label("Edit")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, win, cx| {
+                                                                            this.start_edit_note(
+                                                                                note_id,
+                                                                                note_body_for_edit
+                                                                                    .clone(),
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Button::new(("note-del", note_id))
+                                                                    .xsmall()
+                                                                    .ghost()
+                                                                    .icon(IconName::Delete)
+                                                                    .tooltip("Delete note")
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, win, cx| {
+                                                                            this.delete_note(
+                                                                                note_id, win, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .when_some(note.quote, |card, q| {
+                                                card.child(
+                                                    div()
+                                                        .p_1p5()
+                                                        .rounded_sm()
+                                                        .border_l_2()
+                                                        .border_color(primary)
+                                                        .bg(accent_bg)
+                                                        .text_xs()
+                                                        .text_color(muted_fg)
+                                                        .child(q),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(fg)
+                                                    .child(note.body),
+                                            )
+                                    }))
+                            }
+                        }
                     }),
             )
     }
 
     fn render_ai_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_doc = self.current_tab().doc.is_some();
-        let has_selection = self.current_tab().selected_text().is_some();
+        let tab = self.current_tab();
+        let has_doc = tab.doc.is_some();
+        let has_selection = tab.selected_text().is_some();
         let open_docs_count = self.tabs.iter().filter(|t| t.doc.is_some()).count();
         let is_loaded = matches!(self.ai_model_status, AiModelStatus::Loaded { .. });
         let is_loading_model = matches!(self.ai_model_status, AiModelStatus::Loading(_));
         let prompt_has_text = !self.ai_prompt_input.read(cx).value().trim().is_empty();
         let model_has_text = !self.ai_model_input.read(cx).value().trim().is_empty();
+        let ai_scope = tab.ai_scope;
+        let ai_context_used = tab.ai_context_used;
+        let ai_session_context = tab.ai_session_context;
+        let ai_is_streaming_this_tab = self.ai_generating && self.ai_active_tab_id == tab.id;
 
         let theme = cx.theme();
         let sidebar_bg = theme.sidebar;
@@ -2848,11 +3617,11 @@ impl PdfViewerApp {
                 has_mtp,
             } => {
                 let mtp = if *has_mtp { " · MTP" } else { "" };
-                if self.ai_session_context > 0 {
+                if ai_session_context > 0 {
                     format!(
                         "{name} · {backend}{mtp} ({}/{} · max {})",
-                        self.ai_context_used,
-                        format_k_tokens(self.ai_session_context),
+                        ai_context_used,
+                        format_k_tokens(ai_session_context),
                         format_k_tokens(*max_context)
                     )
                 } else {
@@ -2865,7 +3634,7 @@ impl PdfViewerApp {
         };
 
         let discovered = self.ai_discovered_models.clone();
-        let messages = self.ai_messages.clone();
+        let messages = tab.ai_messages.clone();
         let msg_count = messages.len();
         let ai_generating = self.ai_generating;
         let app_weak_for_models = cx.entity().downgrade();
@@ -2941,7 +3710,7 @@ impl PdfViewerApp {
                                     .ghost()
                                     .icon(IconName::Delete)
                                     .tooltip("Clear conversation")
-                                    .disabled(self.ai_messages.is_empty() && !ai_generating)
+                                    .disabled(messages.is_empty() && !ai_generating)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.reset_ai_chat(cx);
                                     })),
@@ -3082,10 +3851,12 @@ impl PdfViewerApp {
                                             .label("Sel")
                                             .tooltip("Use selected PDF text")
                                             .disabled(!has_selection)
-                                            .selected(self.ai_scope == ContextScope::Selection)
+                                            .selected(ai_scope == ContextScope::Selection)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ai_scope = ContextScope::Selection;
-                                                this.ai_chat_has_context = false;
+                                                let t = this.current_tab_mut();
+                                                t.ai_scope = ContextScope::Selection;
+                                                t.ai_chat_has_context = false;
+                                                this.save_current_tab_record();
                                                 cx.notify();
                                             })),
                                     )
@@ -3094,10 +3865,12 @@ impl PdfViewerApp {
                                             .label("Page")
                                             .tooltip("Use current page")
                                             .disabled(!has_doc)
-                                            .selected(self.ai_scope == ContextScope::CurrentPage)
+                                            .selected(ai_scope == ContextScope::CurrentPage)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ai_scope = ContextScope::CurrentPage;
-                                                this.ai_chat_has_context = false;
+                                                let t = this.current_tab_mut();
+                                                t.ai_scope = ContextScope::CurrentPage;
+                                                t.ai_chat_has_context = false;
+                                                this.save_current_tab_record();
                                                 cx.notify();
                                             })),
                                     )
@@ -3106,10 +3879,12 @@ impl PdfViewerApp {
                                             .label("Doc")
                                             .tooltip("Use current document")
                                             .disabled(!has_doc)
-                                            .selected(self.ai_scope == ContextScope::CurrentDoc)
+                                            .selected(ai_scope == ContextScope::CurrentDoc)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ai_scope = ContextScope::CurrentDoc;
-                                                this.ai_chat_has_context = false;
+                                                let t = this.current_tab_mut();
+                                                t.ai_scope = ContextScope::CurrentDoc;
+                                                t.ai_chat_has_context = false;
+                                                this.save_current_tab_record();
                                                 cx.notify();
                                             })),
                                     )
@@ -3122,10 +3897,12 @@ impl PdfViewerApp {
                                             })
                                             .tooltip("Use all open PDF documents")
                                             .disabled(open_docs_count == 0)
-                                            .selected(self.ai_scope == ContextScope::AllDocs)
+                                            .selected(ai_scope == ContextScope::AllDocs)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.ai_scope = ContextScope::AllDocs;
-                                                this.ai_chat_has_context = false;
+                                                let t = this.current_tab_mut();
+                                                t.ai_scope = ContextScope::AllDocs;
+                                                t.ai_chat_has_context = false;
+                                                this.save_current_tab_record();
                                                 cx.notify();
                                             })),
                                     ),
@@ -3219,7 +3996,8 @@ impl PdfViewerApp {
                                         .child(msg.label)
                                 } else {
                                     let has_thinking = !msg.thinking.is_empty();
-                                    let is_streaming = ai_generating && idx + 1 == msg_count;
+                                    let is_streaming =
+                                        ai_is_streaming_this_tab && idx + 1 == msg_count;
                                     let answer_for_copy = msg.answer.clone();
                                     v_flex()
                                         .p_2p5()
@@ -3287,11 +4065,13 @@ impl PdfViewerApp {
                                                             .on_click(cx.listener(
                                                                 move |this, _, _, cx| {
                                                                     if let Some(m) = this
+                                                                        .current_tab_mut()
                                                                         .ai_messages
                                                                         .get_mut(idx)
                                                                     {
                                                                         m.show_thinking =
                                                                             !m.show_thinking;
+                                                                        this.save_current_tab_record();
                                                                         cx.notify();
                                                                     }
                                                                 },
@@ -3455,13 +4235,41 @@ impl Render for PdfViewerApp {
             "PdfViewer"
         };
 
-        let match_counter = if self.search_query.trim().is_empty() {
+        let match_counter = if tab.search_query.trim().is_empty() {
             String::new()
         } else if tab.search_matches.is_empty() {
             "0 / 0".into()
         } else {
             format!("{} / {}", tab.active_match + 1, tab.search_matches.len())
         };
+        let search_case_sensitive = tab.search_case_sensitive;
+        let recent_searches = tab
+            .record
+            .as_ref()
+            .map(|r| r.recent_searches.clone())
+            .unwrap_or_default();
+        let is_page_bookmarked = tab
+            .record
+            .as_ref()
+            .is_some_and(|r| r.is_bookmarked(cur_page));
+        let reading_progress_label = tab
+            .record
+            .as_ref()
+            .filter(|_| has_doc && page_count > 0)
+            .map(|r| format!("Read {:.0}%", r.progress_percent()));
+        let notes_bookmarks_badge = tab.record.as_ref().and_then(|r| {
+            let n = r.notes.len();
+            let b = r.bookmarks.len();
+            if n == 0 && b == 0 {
+                None
+            } else if n > 0 && b > 0 {
+                Some(format!("{n} notes · {b}★"))
+            } else if n > 0 {
+                Some(format!("{n} notes"))
+            } else {
+                Some(format!("{b}★"))
+            }
+        });
 
         let indexing_note = tab.doc.as_ref().and_then(|d| {
             if d.text_indexed_count < d.page_count() {
@@ -3853,6 +4661,12 @@ impl Render for PdfViewerApp {
             .on_action(cx.listener(|this, _: &CycleTheme, win, cx| this.cycle_theme(win, cx)))
             .on_action(cx.listener(|this, _: &CycleLayout, win, cx| this.cycle_layout(win, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleNotes, win, cx| {
+                this.toggle_notes_sidebar(win, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBookmark, win, cx| {
+                this.toggle_bookmark(win, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleAiPanel, win, cx| {
                 this.toggle_ai_panel(win, cx);
             }))
@@ -3875,6 +4689,7 @@ impl Render for PdfViewerApp {
                 let tab = this.current_tab_mut();
                 tab.render_mode = tab.render_mode.toggled();
                 tab.last_requested_keys.clear();
+                this.save_current_tab_record();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleAutoReload, _, cx| {
@@ -4178,6 +4993,21 @@ impl Render for PdfViewerApp {
                                                 .disabled(!can_next)
                                                 .on_click(cx.listener(|this, _, win, cx| {
                                                     this.next_page(win, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("bookmark-btn")
+                                                .ghost()
+                                                .icon(if is_page_bookmarked {
+                                                    IconName::StarFill
+                                                } else {
+                                                    IconName::Star
+                                                })
+                                                .selected(is_page_bookmarked)
+                                                .tooltip("Bookmark Current Page (D)")
+                                                .disabled(!has_doc)
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.toggle_bookmark(win, cx);
                                                 })),
                                         ),
                                 )
@@ -4560,6 +5390,7 @@ impl Render for PdfViewerApp {
                                                     let t = this.current_tab_mut();
                                                     t.render_mode = t.render_mode.toggled();
                                                     t.last_requested_keys.clear();
+                                                    this.save_current_tab_record();
                                                     cx.notify();
                                                 })),
                                         )
@@ -4589,8 +5420,10 @@ impl Render for PdfViewerApp {
                         ),
                 )
             })
-            // Find Bar (with real gpui-component Input + ButtonGroup)
+            // Find Bar (with real gpui-component Input + ButtonGroup + Recent Searches)
             .when(self.find_bar_open && !self.presentation_mode, |root| {
+                let app_for_searches = app_weak.clone();
+                let has_recent_searches = !recent_searches.is_empty();
                 root.child(
                     h_flex()
                         .w_full()
@@ -4610,18 +5443,53 @@ impl Render for PdfViewerApp {
                                     .prefix(Icon::new(IconName::Search).xsmall()),
                             ),
                         )
+                        .when(has_recent_searches, |bar| {
+                            let queries = recent_searches.clone();
+                            bar.child(
+                                Button::new("find-history")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Recent")
+                                    .dropdown_caret(true)
+                                    .tooltip("Recent searches in this PDF")
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for q in &queries {
+                                            let query = q.clone();
+                                            let app = app_for_searches.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(query.clone())
+                                                    .icon(IconName::Search)
+                                                    .on_click(move |_, win, cx| {
+                                                        if let Some(a) = app.upgrade() {
+                                                            a.update(cx, |this, cx| {
+                                                                this.apply_search_query(
+                                                                    query.clone(),
+                                                                    win,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                        })
                         .child(
                             Button::new("find-case")
                                 .xsmall()
                                 .outline()
                                 .icon(IconName::CaseSensitive)
                                 .tooltip("Match Case")
-                                .selected(self.search_case_sensitive)
+                                .selected(search_case_sensitive)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.search_case_sensitive = !this.search_case_sensitive;
-                                    let q = this.search_query.clone();
-                                    let cs = this.search_case_sensitive;
-                                    this.current_tab_mut().recompute_search(&q, cs);
+                                    let tab = this.current_tab_mut();
+                                    tab.search_case_sensitive = !tab.search_case_sensitive;
+                                    let q = tab.search_query.clone();
+                                    let cs = tab.search_case_sensitive;
+                                    tab.recompute_search(&q, cs);
+                                    this.save_current_tab_record();
                                     cx.notify();
                                 })),
                         )
@@ -4752,6 +5620,12 @@ impl Render for PdfViewerApp {
                         .h(px(STATUS_BAR_HEIGHT))
                         .flex_none()
                         .left(div().overflow_hidden().child(status_left))
+                        .when_some(reading_progress_label, |bar, progress| {
+                            bar.right(Tag::secondary().xsmall().child(progress))
+                        })
+                        .when_some(notes_bookmarks_badge, |bar, badge| {
+                            bar.right(Tag::secondary().xsmall().child(badge))
+                        })
                         .right(self.layout_mode.label())
                         .right(format!("{zoom_percent}%"))
                         .when(is_tiled, |bar| {
@@ -4951,6 +5825,8 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("t", CycleTheme, Some("PdfViewer")),
         KeyBinding::new("l", CycleLayout, Some("PdfViewer")),
         KeyBinding::new("b", ToggleSidebar, Some("PdfViewer")),
+        KeyBinding::new("n", ToggleNotes, Some("PdfViewer")),
+        KeyBinding::new("d", ToggleBookmark, Some("PdfViewer")),
         KeyBinding::new("a", ToggleAiPanel, Some("PdfViewer")),
         KeyBinding::new("i", ToggleInfo, Some("PdfViewer")),
         KeyBinding::new("m", ToggleRenderMode, Some("PdfViewer")),
@@ -5020,6 +5896,8 @@ fn register_menus(cx: &mut App) {
             MenuItem::action("Command Palette…", ToggleCommandPalette),
             MenuItem::separator(),
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Notes & Bookmarks", ToggleNotes),
+            MenuItem::action("Bookmark Current Page", ToggleBookmark),
             MenuItem::action("Toggle AI Assistant", ToggleAiPanel),
             MenuItem::separator(),
             MenuItem::action("Zoom In", ZoomIn),

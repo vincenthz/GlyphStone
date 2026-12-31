@@ -7,7 +7,9 @@ use std::time::SystemTime;
 
 use gpui::{Bounds, Pixels, RenderImage, ScrollHandle, Task, Window};
 
+use crate::ai_worker::ContextScope;
 use crate::pdf_meta::{DocMetadata, OutlineItem, PageLink};
+use crate::pdf_store::{PdfRecord, StoredAiMessage, save_pdf_record};
 use crate::pdf_text::{PageText, SearchMatch, search_pages};
 use crate::read_pdf::{
     MAX_FULL_PAGE_DIM, MAX_TILE_DIM, PdfWorker, ReadingTheme, RenderKey, RenderMode, RenderedPage,
@@ -29,6 +31,7 @@ pub enum SidebarTab {
     Contents,
     Thumbnails,
     Search,
+    Notes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,7 @@ impl FileStamp {
 pub struct DocumentState {
     pub id: u64,
     pub path: PathBuf,
+    pub blake2b256: String,
     pub page_sizes: Vec<(f32, f32)>,
     pub metadata: DocMetadata,
     pub outline: Vec<OutlineItem>,
@@ -236,6 +240,15 @@ pub struct TabState {
     pub error: Option<String>,
     pub pending_password: Option<String>,
     pub pending_path: Option<PathBuf>,
+    // Per-PDF persistent state (backed by blake2b256 JSON record)
+    pub record: Option<PdfRecord>,
+    pub search_query: String,
+    pub search_case_sensitive: bool,
+    pub ai_messages: Vec<StoredAiMessage>,
+    pub ai_scope: ContextScope,
+    pub ai_chat_has_context: bool,
+    pub ai_context_used: usize,
+    pub ai_session_context: usize,
 }
 
 impl TabState {
@@ -272,7 +285,38 @@ impl TabState {
             error: None,
             pending_password: None,
             pending_path: None,
+            record: None,
+            search_query: String::new(),
+            search_case_sensitive: false,
+            ai_messages: Vec::new(),
+            ai_scope: ContextScope::CurrentDoc,
+            ai_chat_has_context: false,
+            ai_context_used: 0,
+            ai_session_context: 0,
         }
+    }
+
+    /// Mirrors current tab state into `self.record` and persists it to the app data directory.
+    pub fn save_record(&mut self, active_ai_model: Option<&str>) {
+        let Some(record) = &mut self.record else {
+            return;
+        };
+        record.record_page_visit(self.page_index);
+        record.zoom_mode = self.zoom_mode;
+        record.rotation = self.rotation;
+        record.render_mode = self.render_mode;
+        let mut outlines: Vec<String> = self.collapsed_outlines.iter().cloned().collect();
+        outlines.sort();
+        record.collapsed_outlines = outlines;
+        record.set_search_state(&self.search_query, self.search_case_sensitive);
+        record.ai_messages = self.ai_messages.clone();
+        record.ai_scope = self.ai_scope;
+        if let Some(model) = active_ai_model
+            && !model.is_empty()
+        {
+            record.ai_model_used = Some(model.to_string());
+        }
+        save_pdf_record(record);
     }
 
     pub fn title(&self) -> String {

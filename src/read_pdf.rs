@@ -143,8 +143,9 @@ impl ReadingTheme {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RenderMode {
+    #[default]
     Raster,
     Svg,
 }
@@ -246,6 +247,7 @@ pub enum WorkerEvent {
     Loaded {
         doc_id: u64,
         path: PathBuf,
+        blake2b256: String,
         page_sizes: Vec<(f32, f32)>,
         metadata: Box<DocMetadata>,
         outline: Vec<OutlineItem>,
@@ -574,6 +576,7 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
             }
         };
         let file_size_bytes = data.len() as u64;
+        let blake2b256 = crate::pdf_store::blake2b256_hex(&data);
 
         let password_str = load_req.password.as_deref().unwrap_or("");
         let pdf = match hayro::hayro_syntax::Pdf::new_with_password(data, password_str) {
@@ -609,6 +612,7 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
         tx.send(WorkerEvent::Loaded {
             doc_id,
             path: load_req.path,
+            blake2b256,
             page_sizes,
             metadata: Box::new(metadata),
             outline,
