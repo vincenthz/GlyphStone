@@ -58,6 +58,8 @@ pub struct AppSession {
     pub active_tab: usize,
     #[serde(default)]
     pub theme: ReadingTheme,
+    #[serde(default = "default_true")]
+    pub preserve_images_in_dark: bool,
     #[serde(default)]
     pub layout_mode: LayoutMode,
     #[serde(default = "default_true")]
@@ -83,6 +85,7 @@ impl Default for AppSession {
             tabs: Vec::new(),
             active_tab: 0,
             theme: ReadingTheme::Light,
+            preserve_images_in_dark: true,
             layout_mode: LayoutMode::Single,
             auto_reload: true,
             two_page_cover: true,

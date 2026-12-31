@@ -584,6 +584,7 @@ impl TabState {
         zoom: f32,
         scale_factor: f32,
         theme: ReadingTheme,
+        preserve_images: bool,
         tile: Option<TileRect>,
     ) -> RenderKey {
         let mut raster_scale = quantize_scale(zoom * scale_factor);
@@ -601,6 +602,7 @@ impl TabState {
             raster_scale,
             self.rotation,
             theme,
+            preserve_images,
             self.render_mode,
             tile,
         )
@@ -608,6 +610,7 @@ impl TabState {
 
     /// Computes which pages are currently visible, ensures they are rendered (using cache hits
     /// immediately), and queues prefetches for adjacent pages.
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_renders(
         &mut self,
         window: &mut Window,
@@ -615,6 +618,7 @@ impl TabState {
         avail_h: f32,
         layout: LayoutMode,
         theme: ReadingTheme,
+        preserve_images: bool,
         two_page_cover: bool,
     ) {
         let Some(doc_id) = self.doc.as_ref().map(|d| d.id) else {
@@ -759,7 +763,14 @@ impl TabState {
         let mut missing_active = Vec::new();
         let mut all_desired = Vec::new();
         for (page_idx, zoom, tile) in visible_pages {
-            let key = self.desired_key_for_page(page_idx, zoom, scale_factor, theme, tile);
+            let key = self.desired_key_for_page(
+                page_idx,
+                zoom,
+                scale_factor,
+                theme,
+                preserve_images,
+                tile,
+            );
             all_desired.push(key);
             if let Some(cached) = self.page_cache.get(key) {
                 let already_shown = if key.tile.is_some() {
@@ -789,7 +800,9 @@ impl TabState {
 
         let missing_prefetch: Vec<RenderKey> = prefetch_pages
             .into_iter()
-            .map(|(p, z)| self.desired_key_for_page(p, z, scale_factor, theme, None))
+            .map(|(p, z)| {
+                self.desired_key_for_page(p, z, scale_factor, theme, preserve_images, None)
+            })
             .filter(|k| !self.page_cache.contains(*k))
             .collect();
 
@@ -948,6 +961,7 @@ mod tests {
             1.0,
             Rotation::Deg0,
             ReadingTheme::Light,
+            false,
             RenderMode::Svg,
             None,
         );
@@ -956,6 +970,7 @@ mod tests {
             1.0,
             Rotation::Deg0,
             ReadingTheme::Light,
+            false,
             RenderMode::Svg,
             None,
         );
@@ -964,6 +979,7 @@ mod tests {
             1.0,
             Rotation::Deg0,
             ReadingTheme::Light,
+            false,
             RenderMode::Svg,
             None,
         );

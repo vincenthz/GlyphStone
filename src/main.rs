@@ -93,6 +93,8 @@ actions!(
         RotateCw,
         RotateCcw,
         CycleTheme,
+        ToggleNightMode,
+        TogglePreserveImages,
         CycleLayout,
         ToggleSidebar,
         ToggleNotes,
@@ -135,6 +137,7 @@ struct PdfViewerApp {
     session: AppSession,
     layout_mode: LayoutMode,
     theme: ReadingTheme,
+    preserve_images_in_dark: bool,
     auto_reload: bool,
     two_page_cover: bool,
     sidebar_open: bool,
@@ -192,6 +195,7 @@ impl PdfViewerApp {
         let session = AppSession::load();
         let layout_mode = session.layout_mode;
         let theme = session.theme;
+        let preserve_images_in_dark = session.preserve_images_in_dark;
         let auto_reload = session.auto_reload;
         let two_page_cover = session.two_page_cover;
         let ai_thinking = session.ai_thinking;
@@ -359,6 +363,7 @@ impl PdfViewerApp {
             session,
             layout_mode,
             theme,
+            preserve_images_in_dark,
             auto_reload,
             two_page_cover,
             sidebar_open: false,
@@ -842,6 +847,7 @@ impl PdfViewerApp {
         let page_index = tab.page_index;
         let rotation = tab.rotation;
         let theme = self.theme;
+        let preserve_images = self.preserve_images_in_dark;
         let stem = doc
             .path
             .file_stem()
@@ -873,6 +879,7 @@ impl PdfViewerApp {
                             page_index,
                             rotation,
                             theme,
+                            preserve_images,
                             format,
                             scale: 2.0,
                             output_path: out_path,
@@ -1053,8 +1060,17 @@ impl PdfViewerApp {
                     let (avail_w, avail_h) = self.available_viewport(window, cx);
                     let layout = self.layout_mode;
                     let theme = self.theme;
+                    let preserve_images = self.preserve_images_in_dark;
                     let cover = self.two_page_cover;
-                    self.tabs[tab_idx].sync_renders(window, avail_w, avail_h, layout, theme, cover);
+                    self.tabs[tab_idx].sync_renders(
+                        window,
+                        avail_w,
+                        avail_h,
+                        layout,
+                        theme,
+                        preserve_images,
+                        cover,
+                    );
 
                     if restored_from_store
                         && !keep_state
@@ -1215,6 +1231,7 @@ impl PdfViewerApp {
             .collect();
         self.session.active_tab = self.active_tab;
         self.session.theme = self.theme;
+        self.session.preserve_images_in_dark = self.preserve_images_in_dark;
         self.session.layout_mode = self.layout_mode;
         self.session.auto_reload = self.auto_reload;
         self.session.two_page_cover = self.two_page_cover;
@@ -1897,6 +1914,32 @@ impl PdfViewerApp {
 
     fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_reading_theme(self.theme.next(), window, cx);
+    }
+
+    fn toggle_night_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if self.theme == ReadingTheme::Night {
+            ReadingTheme::Light
+        } else {
+            ReadingTheme::Night
+        };
+        self.set_reading_theme(next, window, cx);
+    }
+
+    fn toggle_preserve_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preserve_images_in_dark = !self.preserve_images_in_dark;
+        for tab in &mut self.tabs {
+            tab.last_requested_keys.clear();
+        }
+        self.persist_session();
+        window.push_notification(
+            Notification::info(if self.preserve_images_in_dark {
+                "Images stay original in Dark / Night mode"
+            } else {
+                "Images invert with page in Dark / Night mode"
+            }),
+            cx,
+        );
+        cx.notify();
     }
 
     fn set_layout_mode(
@@ -2609,9 +2652,21 @@ impl PdfViewerApp {
                         )
                         .item(
                             CommandItem::new()
-                                .label("Cycle Theme (Light / Sepia / Dark)")
+                                .label("Cycle Theme (Light / Sepia / Dark / Night)")
                                 .icon(IconName::Palette)
                                 .action(Box::new(CycleTheme)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Toggle Night Mode (Black Background)")
+                                .icon(IconName::Moon)
+                                .action(Box::new(ToggleNightMode)),
+                        )
+                        .item(
+                            CommandItem::new()
+                                .label("Keep Images Original in Dark / Night Mode")
+                                .icon(IconName::Eye)
+                                .action(Box::new(TogglePreserveImages)),
                         )
                         .item(
                             CommandItem::new()
@@ -2697,20 +2752,22 @@ impl PdfViewerApp {
                                 (1, 6) => this.set_zoom_mode(ZoomMode::Custom(1.0), window, cx),
                                 (1, 7) => this.cycle_layout(window, cx),
                                 (1, 8) => this.cycle_theme(window, cx),
-                                (1, 9) => this.rotate(true, cx),
-                                (1, 10) => {
+                                (1, 9) => this.toggle_night_mode(window, cx),
+                                (1, 10) => this.toggle_preserve_images(window, cx),
+                                (1, 11) => this.rotate(true, cx),
+                                (1, 12) => {
                                     this.auto_reload = !this.auto_reload;
                                     this.persist_session();
                                     cx.notify();
                                 }
-                                (1, 11) => {
+                                (1, 13) => {
                                     let tab = this.current_tab_mut();
                                     tab.render_mode = tab.render_mode.toggled();
                                     tab.last_requested_keys.clear();
                                     this.save_current_tab_record();
                                     cx.notify();
                                 }
-                                (1, 12) => this.toggle_presentation(window, cx),
+                                (1, 14) => this.toggle_presentation(window, cx),
                                 // AI
                                 (2, 0) => this.toggle_ai_panel(window, cx),
                                 (2, 1) => this.ai_summarize(cx),
@@ -2743,8 +2800,14 @@ impl PdfViewerApp {
         let (raw_w, raw_h) = doc.raw_page_size(page_index).unwrap_or((612.0, 792.0));
         let rotation = tab.rotation;
 
-        let desired_full =
-            tab.desired_key_for_page(page_index, zoom, scale_factor, self.theme, None);
+        let desired_full = tab.desired_key_for_page(
+            page_index,
+            zoom,
+            scale_factor,
+            self.theme,
+            self.preserve_images_in_dark,
+            None,
+        );
         let full_image: Option<RenderedPage> = tab
             .page_cache
             .peek(desired_full)
@@ -2760,10 +2823,12 @@ impl PdfViewerApp {
                     .map(|(_, page)| page)
             });
 
+        let expected_preserve = self.preserve_images_in_dark && self.theme.is_inverted();
         let active_tile = tab.displayed_tile.as_ref().and_then(|(key, page)| {
             if key.page_index == page_index
                 && key.rotation == rotation
                 && key.theme == self.theme
+                && key.preserve_images == expected_preserve
                 && let Some(tile) = key.tile
             {
                 Some((tile, page.clone()))
@@ -2776,6 +2841,7 @@ impl PdfViewerApp {
             ReadingTheme::Light => rgb(0xffffff),
             ReadingTheme::Sepia => rgb(0xf6ecd4),
             ReadingTheme::Dark => rgb(0x1c1c20),
+            ReadingTheme::Night => rgb(0x000000),
         };
 
         // Search highlight rects on this page
@@ -4194,11 +4260,19 @@ impl Render for PdfViewerApp {
         let (avail_w, avail_h) = self.available_viewport(window, cx);
         let layout = self.layout_mode;
         let theme = self.theme;
+        let preserve_images = self.preserve_images_in_dark;
         let cover = self.two_page_cover;
         let scale_factor = window.scale_factor();
 
-        self.current_tab_mut()
-            .sync_renders(window, avail_w, avail_h, layout, theme, cover);
+        self.current_tab_mut().sync_renders(
+            window,
+            avail_w,
+            avail_h,
+            layout,
+            theme,
+            preserve_images,
+            cover,
+        );
         self.current_tab().page_bounds.borrow_mut().clear();
 
         let tab = self.current_tab();
@@ -4287,11 +4361,13 @@ impl Render for PdfViewerApp {
             ReadingTheme::Light => rgb(0xe4e4e7),
             ReadingTheme::Sepia => rgb(0xddd4c0),
             ReadingTheme::Dark => rgb(0x141418),
+            ReadingTheme::Night => rgb(0x000000),
         };
         let placeholder_bg = match self.theme {
             ReadingTheme::Light => rgb(0xd4d4d8),
             ReadingTheme::Sepia => rgb(0xcfc4ad),
             ReadingTheme::Dark => rgb(0x26262c),
+            ReadingTheme::Night => rgb(0x0d0d10),
         };
 
         // Build viewport content according to LayoutMode.
@@ -4607,10 +4683,11 @@ impl Render for PdfViewerApp {
         let current_layout = self.layout_mode;
         let current_cover = self.two_page_cover;
         let current_theme = self.theme;
+        let current_preserve_images = self.preserve_images_in_dark;
         let theme_icon = match current_theme {
             ReadingTheme::Light => IconName::Sun,
             ReadingTheme::Sepia => IconName::Palette,
-            ReadingTheme::Dark => IconName::Moon,
+            ReadingTheme::Dark | ReadingTheme::Night => IconName::Moon,
         };
 
         v_flex()
@@ -4659,6 +4736,12 @@ impl Render for PdfViewerApp {
             .on_action(cx.listener(|this, _: &RotateCw, _, cx| this.rotate(true, cx)))
             .on_action(cx.listener(|this, _: &RotateCcw, _, cx| this.rotate(false, cx)))
             .on_action(cx.listener(|this, _: &CycleTheme, win, cx| this.cycle_theme(win, cx)))
+            .on_action(cx.listener(|this, _: &ToggleNightMode, win, cx| {
+                this.toggle_night_mode(win, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreserveImages, win, cx| {
+                this.toggle_preserve_images(win, cx);
+            }))
             .on_action(cx.listener(|this, _: &CycleLayout, win, cx| this.cycle_layout(win, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleNotes, win, cx| {
@@ -5204,6 +5287,8 @@ impl Render for PdfViewerApp {
                                                         let a1 = app_for_theme.clone();
                                                         let a2 = app_for_theme.clone();
                                                         let a3 = app_for_theme.clone();
+                                                        let a4 = app_for_theme.clone();
+                                                        let a5 = app_for_theme.clone();
                                                         menu.item(
                                                             PopupMenuItem::new("Light")
                                                                 .icon(IconName::Sun)
@@ -5260,6 +5345,41 @@ impl Render for PdfViewerApp {
                                                                         });
                                                                     }
                                                                 }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new("Night (Black)")
+                                                                .icon(IconName::Moon)
+                                                                .checked(
+                                                                    current_theme
+                                                                        == ReadingTheme::Night,
+                                                                )
+                                                                .on_click(move |_, win, cx| {
+                                                                    if let Some(a) = a4.upgrade() {
+                                                                        a.update(cx, |this, cx| {
+                                                                            this.set_reading_theme(
+                                                                                ReadingTheme::Night,
+                                                                                win,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }
+                                                                }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                "Keep Images Original",
+                                                            )
+                                                            .checked(current_preserve_images)
+                                                            .on_click(move |_, win, cx| {
+                                                                if let Some(a) = a5.upgrade() {
+                                                                    a.update(cx, |this, cx| {
+                                                                        this.toggle_preserve_images(
+                                                                            win, cx,
+                                                                        );
+                                                                    });
+                                                                }
+                                                            }),
                                                         )
                                                     },
                                                 ),
@@ -5632,6 +5752,15 @@ impl Render for PdfViewerApp {
                             bar.right(Tag::secondary().xsmall().child("Tiled"))
                         })
                         .right(self.theme.label())
+                        .when(self.theme.is_inverted(), |bar| {
+                            bar.right(Tag::secondary().xsmall().child(
+                                if self.preserve_images_in_dark {
+                                    "Images: Original"
+                                } else {
+                                    "Images: Inverted"
+                                },
+                            ))
+                        })
                         .when(self.auto_reload, |bar| {
                             bar.right(Tag::secondary().xsmall().child("Auto-Reload"))
                         }),
@@ -5642,7 +5771,7 @@ impl Render for PdfViewerApp {
 
 fn apply_reading_theme_to_ui(theme: ReadingTheme, window: Option<&mut Window>, cx: &mut App) {
     let mode = match theme {
-        ReadingTheme::Dark => ThemeMode::Dark,
+        ReadingTheme::Dark | ReadingTheme::Night => ThemeMode::Dark,
         ReadingTheme::Light | ReadingTheme::Sepia => ThemeMode::Light,
     };
     Theme::change(mode, window, cx);
@@ -5823,6 +5952,8 @@ fn register_keybindings(cx: &mut App) {
         KeyBinding::new("r", RotateCw, Some("PdfViewer")),
         KeyBinding::new("shift-r", RotateCcw, Some("PdfViewer")),
         KeyBinding::new("t", CycleTheme, Some("PdfViewer")),
+        KeyBinding::new("shift-t", ToggleNightMode, Some("PdfViewer")),
+        KeyBinding::new("shift-i", TogglePreserveImages, Some("PdfViewer")),
         KeyBinding::new("l", CycleLayout, Some("PdfViewer")),
         KeyBinding::new("b", ToggleSidebar, Some("PdfViewer")),
         KeyBinding::new("n", ToggleNotes, Some("PdfViewer")),
@@ -5907,7 +6038,12 @@ fn register_menus(cx: &mut App) {
             MenuItem::action("Fit Width", ZoomFitWidth),
             MenuItem::separator(),
             MenuItem::action("Cycle Layout (Single / Scroll / 2-Page)", CycleLayout),
-            MenuItem::action("Cycle Theme (Light / Sepia / Dark)", CycleTheme),
+            MenuItem::action("Cycle Theme (Light / Sepia / Dark / Night)", CycleTheme),
+            MenuItem::action("Toggle Night Mode (Black)", ToggleNightMode),
+            MenuItem::action(
+                "Keep Images Original in Dark / Night Mode",
+                TogglePreserveImages,
+            ),
             MenuItem::action("Rotate Clockwise", RotateCw),
             MenuItem::action("Rotate Counter-Clockwise", RotateCcw),
             MenuItem::action("Toggle Auto-Reload", ToggleAutoReload),

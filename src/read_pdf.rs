@@ -7,15 +7,20 @@ use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 
 use gpui::{Image, ImageFormat, ImageSource, RenderImage};
-use hayro::vello_cpu::color::palette::css::WHITE;
-use hayro::vello_cpu::peniko::ImageAlphaType;
+use hayro::vello_cpu::color::palette::css::{TRANSPARENT, WHITE};
+use hayro::vello_cpu::peniko::{Fill, ImageAlphaType};
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderSettings, render_into};
+use hayro_interpret::font::GlyphRun;
 use hayro_interpret::hayro_syntax::LoadPdfError;
 use hayro_interpret::hayro_syntax::page::Page;
-use hayro_interpret::kurbo::Affine;
-use hayro_interpret::util::TransformExt;
-use hayro_interpret::{InterpreterCache, InterpreterSettings};
+use hayro_interpret::kurbo::{Affine, BezPath, Rect};
+use hayro_interpret::util::{RectExt, TransformExt};
+use hayro_interpret::{
+    BlendMode, ClipPath, Context as InterpretContext, Device, DrawMode, DrawProps, FillRule,
+    Image as PdfImage, ImageDrawProps, InterpreterCache, InterpreterSettings, SoftMask,
+    interpret_page,
+};
 use hayro_svg::{SvgRenderSettings, convert};
 use image::{Frame, RgbaImage};
 use serde::{Deserialize, Serialize};
@@ -123,6 +128,7 @@ pub enum ReadingTheme {
     Light,
     Sepia,
     Dark,
+    Night,
 }
 
 impl ReadingTheme {
@@ -131,6 +137,7 @@ impl ReadingTheme {
             Self::Light => "Light",
             Self::Sepia => "Sepia",
             Self::Dark => "Dark",
+            Self::Night => "Night",
         }
     }
 
@@ -138,8 +145,14 @@ impl ReadingTheme {
         match self {
             Self::Light => Self::Sepia,
             Self::Sepia => Self::Dark,
-            Self::Dark => Self::Light,
+            Self::Dark => Self::Night,
+            Self::Night => Self::Light,
         }
+    }
+
+    /// Returns `true` for themes that invert page colors (`Dark` and `Night`).
+    pub fn is_inverted(self) -> bool {
+        matches!(self, Self::Dark | Self::Night)
     }
 }
 
@@ -183,6 +196,7 @@ pub struct RenderKey {
     pub scale_milli: u32,
     pub rotation: Rotation,
     pub theme: ReadingTheme,
+    pub preserve_images: bool,
     pub mode: RenderMode,
     pub tile: Option<TileRect>,
 }
@@ -193,6 +207,7 @@ impl RenderKey {
         raster_scale: f32,
         rotation: Rotation,
         theme: ReadingTheme,
+        preserve_images: bool,
         mode: RenderMode,
         tile: Option<TileRect>,
     ) -> Self {
@@ -205,6 +220,7 @@ impl RenderKey {
             scale_milli,
             rotation,
             theme,
+            preserve_images: preserve_images && theme.is_inverted(),
             mode,
             tile,
         }
@@ -310,6 +326,7 @@ pub struct ExportRequest {
     pub page_index: usize,
     pub rotation: Rotation,
     pub theme: ReadingTheme,
+    pub preserve_images: bool,
     pub format: ExportFormat,
     pub scale: f32,
     pub output_path: PathBuf,
@@ -688,10 +705,12 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
                         RenderMode::Raster => render_page_raster(
                             page,
                             &raster_cache,
+                            &text_cache,
                             &interpreter_settings,
                             req.key.raster_scale(),
                             req.key.rotation,
                             req.key.theme,
+                            req.key.preserve_images,
                             req.key.tile,
                         )
                         .map(RenderedPage::Raster),
@@ -731,10 +750,12 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
                     if let Ok(image) = render_page_raster(
                         page,
                         &raster_cache,
+                        &text_cache,
                         &interpreter_settings,
                         scale,
                         Rotation::Deg0,
                         ReadingTheme::Light,
+                        false,
                         None,
                     ) {
                         tx.send(WorkerEvent::ThumbnailRendered {
@@ -766,10 +787,12 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
                         ExportFormat::Png => export_page_png(
                             page,
                             &raster_cache,
+                            &text_cache,
                             &interpreter_settings,
                             exp.scale,
                             exp.rotation,
                             exp.theme,
+                            exp.preserve_images,
                             &exp.output_path,
                         ),
                         ExportFormat::Svg => {
@@ -797,15 +820,80 @@ fn worker_loop(mailbox: Arc<(Mutex<Mailbox>, Condvar)>, tx: AsyncSender<WorkerEv
     }
 }
 
-/// Renders either the full page or a cropped `TileRect` using `hayro::render_into`.
-fn render_to_pixmap<'a>(
-    page: &'a Page<'a>,
-    cache: &hayro::RenderCache<'a>,
-    interpreter_settings: &InterpreterSettings,
+/// Lightweight `hayro_interpret::Device` that records the exact clipped footprint of every
+/// raster image (`PdfImage::Raster`) on a page, ignoring text, vector paths, and stencil masks.
+struct ImageMaskDevice<'r> {
+    ctx: &'r mut RenderContext,
+    has_raster_image: bool,
+}
+
+impl<'a> Device<'a> for ImageMaskDevice<'_> {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_rect(&mut self, _: &Rect, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_glyph_run(&mut self, _: &GlyphRun<'_, 'a>, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, clip_path: &ClipPath) {
+        let old_transform = *self.ctx.transform();
+        let fill = match clip_path.fill {
+            FillRule::NonZero => Fill::NonZero,
+            FillRule::EvenOdd => Fill::EvenOdd,
+        };
+        self.ctx.set_fill_rule(fill);
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.push_clip_path(&clip_path.path);
+        self.ctx.set_transform(old_transform);
+    }
+
+    fn push_clip_rect(&mut self, rect: &Rect) {
+        let old_transform = *self.ctx.transform();
+        self.ctx.set_fill_rule(Fill::NonZero);
+        self.ctx.set_transform(Affine::IDENTITY);
+        self.ctx.push_clip_rect(rect);
+        self.ctx.set_transform(old_transform);
+    }
+
+    fn pop_clip(&mut self) {
+        self.ctx.pop_clip();
+    }
+
+    fn push_transparency_group(
+        &mut self,
+        _: f32,
+        _: Option<SoftMask<'a>>,
+        _: BlendMode,
+        _: bool,
+        _: bool,
+    ) {
+    }
+
+    fn pop_transparency_group(&mut self) {}
+
+    fn draw_image(&mut self, image: PdfImage<'a, '_>, props: ImageDrawProps<'a>) {
+        // Stencil images are monochrome masks painted with the current text/vector fill color
+        // (e.g. Type3 glyphs or icons) and should invert with text. Preserve only raster images.
+        if !matches!(image, PdfImage::Raster(_)) {
+            return;
+        }
+        let local = Rect::new(0.0, 0.0, image.width() as f64, image.height() as f64);
+        let target = Rect::new(0.0, 0.0, self.ctx.width() as f64, self.ctx.height() as f64);
+        if !props.transform.transform_rect_bbox(local).overlaps(target) {
+            return;
+        }
+        self.has_raster_image = true;
+        self.ctx.set_transform(props.transform);
+        self.ctx.set_paint(WHITE);
+        self.ctx.fill_rect(&local);
+    }
+}
+
+/// Computes the page/tile viewport geometry `(ctx_w, ctx_h, transform)` shared by the full
+/// rasterizer and the optional raster-image mask pass.
+fn compute_render_geometry(
+    page: &Page<'_>,
     desired_scale: f32,
     rotation: Rotation,
     tile: Option<TileRect>,
-) -> anyhow::Result<Pixmap> {
+) -> (u16, u16, Affine) {
     let (raw_w, raw_h) = page.render_dimensions();
     let (rot_w, rot_h) = rotation.rotated_size(raw_w, raw_h);
     let scale = clamp_raster_scale(rot_w, rot_h, desired_scale, tile.is_some());
@@ -824,6 +912,80 @@ fn render_to_pixmap<'a>(
         * rotation.affine(f64::from(raw_w), f64::from(raw_h))
         * page.initial_transform(true).to_kurbo();
     let transform = Affine::translate((-offset_x, -offset_y)) * base_transform;
+    (ctx_w, ctx_h, transform)
+}
+
+/// Renders a matching-size RGBA mask where `alpha > 0` marks pixels belonging to PDF raster
+/// images. Returns `None` without rasterizing when the page/tile contains no raster images.
+fn render_image_mask<'a>(
+    page: &'a Page<'a>,
+    interpreter_cache: &InterpreterCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    ctx_w: u16,
+    ctx_h: u16,
+    transform: Affine,
+) -> Option<Vec<u8>> {
+    let mut mask_ctx = RenderContext::new(ctx_w, ctx_h);
+    let target = Rect::new(0.0, 0.0, ctx_w as f64, ctx_h as f64);
+    let mut state = InterpretContext::new(
+        transform,
+        target,
+        interpreter_cache,
+        page.xref(),
+        interpreter_settings.clone(),
+    );
+    let mut device = ImageMaskDevice {
+        ctx: &mut mask_ctx,
+        has_raster_image: false,
+    };
+
+    let crop_box = page.intersected_crop_box().to_kurbo();
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+    let mapped_crop_box = transform
+        .transform_rect_bbox(crop_box)
+        .inflate(1.0 / 256.0, 1.0 / 256.0);
+    let clip_crop_box = !axis_aligned || !mapped_crop_box.contains_rect(target);
+
+    if clip_crop_box {
+        device.ctx.set_transform(transform);
+        device.ctx.push_clip_rect(&crop_box);
+    }
+
+    interpret_page(page, &mut state, &mut device);
+
+    if clip_crop_box {
+        device.pop_clip();
+    }
+
+    if !device.has_raster_image {
+        return None;
+    }
+
+    mask_ctx.flush();
+    let mut mask_pixmap = Pixmap::new(ctx_w, ctx_h);
+    mask_ctx.render_with(
+        &mut mask_pixmap,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(TRANSPARENT),
+            ..Default::default()
+        },
+    );
+    Some(mask_pixmap.take_rgba8(ImageAlphaType::Alpha))
+}
+
+/// Renders either the full page or a cropped `TileRect` using `hayro::render_into`, returning the
+/// rendered pixmap alongside the geometry used (for optional image-preservation masking).
+fn render_to_pixmap<'a>(
+    page: &'a Page<'a>,
+    cache: &hayro::RenderCache<'a>,
+    interpreter_settings: &InterpreterSettings,
+    desired_scale: f32,
+    rotation: Rotation,
+    tile: Option<TileRect>,
+) -> anyhow::Result<(Pixmap, u16, u16, Affine)> {
+    let (ctx_w, ctx_h, transform) = compute_render_geometry(page, desired_scale, rotation, tile);
 
     let mut ctx = RenderContext::new(ctx_w, ctx_h);
     render_into(
@@ -845,19 +1007,22 @@ fn render_to_pixmap<'a>(
             ..Default::default()
         },
     );
-    Ok(pixmap)
+    Ok((pixmap, ctx_w, ctx_h, transform))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_page_raster<'a>(
     page: &'a Page<'a>,
     cache: &hayro::RenderCache<'a>,
+    interpreter_cache: &InterpreterCache<'a>,
     interpreter_settings: &InterpreterSettings,
     desired_scale: f32,
     rotation: Rotation,
     theme: ReadingTheme,
+    preserve_images: bool,
     tile: Option<TileRect>,
 ) -> anyhow::Result<Arc<RenderImage>> {
-    let pixmap = render_to_pixmap(
+    let (pixmap, ctx_w, ctx_h, transform) = render_to_pixmap(
         page,
         cache,
         interpreter_settings,
@@ -871,28 +1036,57 @@ fn render_page_raster<'a>(
         anyhow::bail!("rendered pixmap has zero dimensions ({width}x{height})");
     }
 
+    let image_mask = if preserve_images && theme.is_inverted() {
+        render_image_mask(
+            page,
+            interpreter_cache,
+            interpreter_settings,
+            ctx_w,
+            ctx_h,
+            transform,
+        )
+    } else {
+        None
+    };
+
     let mut bytes = pixmap.take_rgba8(ImageAlphaType::Alpha);
-    rgba_to_bgra_with_theme_in_place(&mut bytes, theme);
+    rgba_to_bgra_with_theme_in_place(&mut bytes, theme, image_mask.as_deref());
 
     let buffer = RgbaImage::from_raw(width, height, bytes)
         .ok_or_else(|| anyhow::anyhow!("pixmap byte length mismatch for {width}x{height}"))?;
     Ok(Arc::new(RenderImage::new([Frame::new(buffer)])))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn export_page_png<'a>(
     page: &'a Page<'a>,
     cache: &hayro::RenderCache<'a>,
+    interpreter_cache: &InterpreterCache<'a>,
     interpreter_settings: &InterpreterSettings,
     scale: f32,
     rotation: Rotation,
     theme: ReadingTheme,
+    preserve_images: bool,
     output_path: &PathBuf,
 ) -> anyhow::Result<()> {
-    let pixmap = render_to_pixmap(page, cache, interpreter_settings, scale, rotation, None)?;
+    let (pixmap, ctx_w, ctx_h, transform) =
+        render_to_pixmap(page, cache, interpreter_settings, scale, rotation, None)?;
     if theme != ReadingTheme::Light {
+        let image_mask = if preserve_images && theme.is_inverted() {
+            render_image_mask(
+                page,
+                interpreter_cache,
+                interpreter_settings,
+                ctx_w,
+                ctx_h,
+                transform,
+            )
+        } else {
+            None
+        };
         let (pw, ph) = (pixmap.width(), pixmap.height());
         let mut rgba = pixmap.take_rgba8(ImageAlphaType::Alpha);
-        apply_theme_rgba_in_place(&mut rgba, theme);
+        apply_theme_rgba_in_place(&mut rgba, theme, image_mask.as_deref());
         let themed = hayro::vello_cpu::Pixmap::from_parts(
             rgba,
             pw,
@@ -931,8 +1125,27 @@ pub fn clamp_raster_scale(
     desired_scale.clamp(min_scale, max_scale)
 }
 
+#[inline]
+fn blend_u8(inverted: u8, original: u8, keep_alpha: u8) -> u8 {
+    match keep_alpha {
+        0 => inverted,
+        255 => original,
+        a => {
+            let a16 = u16::from(a);
+            let inv_a16 = 255 - a16;
+            ((u16::from(original) * a16 + u16::from(inverted) * inv_a16 + 127) / 255) as u8
+        }
+    }
+}
+
 /// Converts RGBA pixels in place to BGRA for GPUI while applying the selected reading theme.
-pub fn rgba_to_bgra_with_theme_in_place(bytes: &mut [u8], theme: ReadingTheme) {
+/// When `image_mask` is `Some` (same RGBA length as `bytes`), pixels with non-zero mask alpha
+/// keep their original un-inverted RGB colors in `Dark` and `Night` modes.
+pub fn rgba_to_bgra_with_theme_in_place(
+    bytes: &mut [u8],
+    theme: ReadingTheme,
+    image_mask: Option<&[u8]>,
+) {
     match theme {
         ReadingTheme::Light => {
             for px in bytes.as_chunks_mut::<4>().0 {
@@ -949,18 +1162,50 @@ pub fn rgba_to_bgra_with_theme_in_place(bytes: &mut [u8], theme: ReadingTheme) {
                 px[2] = r;
             }
         }
-        ReadingTheme::Dark => {
-            for px in bytes.as_chunks_mut::<4>().0 {
-                let (r, g, b) = invert_luminance_preserving_hue(px[0], px[1], px[2]);
-                px[0] = b;
-                px[1] = g;
-                px[2] = r;
+        ReadingTheme::Dark | ReadingTheme::Night => {
+            let invert = if theme == ReadingTheme::Night {
+                invert_night_mode
+            } else {
+                invert_luminance_preserving_hue
+            };
+            if let Some(mask) = image_mask
+                && mask.len() == bytes.len()
+            {
+                for (px, mpx) in bytes
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask.as_chunks::<4>().0.iter())
+                {
+                    let keep = mpx[3];
+                    let (orig_r, orig_g, orig_b) = (px[0], px[1], px[2]);
+                    let (r, g, b) = if keep == 255 {
+                        (orig_r, orig_g, orig_b)
+                    } else {
+                        let (ir, ig, ib) = invert(orig_r, orig_g, orig_b);
+                        (
+                            blend_u8(ir, orig_r, keep),
+                            blend_u8(ig, orig_g, keep),
+                            blend_u8(ib, orig_b, keep),
+                        )
+                    };
+                    px[0] = b;
+                    px[1] = g;
+                    px[2] = r;
+                }
+            } else {
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    let (r, g, b) = invert(px[0], px[1], px[2]);
+                    px[0] = b;
+                    px[1] = g;
+                    px[2] = r;
+                }
             }
         }
     }
 }
 
-fn apply_theme_rgba_in_place(bytes: &mut [u8], theme: ReadingTheme) {
+fn apply_theme_rgba_in_place(bytes: &mut [u8], theme: ReadingTheme, image_mask: Option<&[u8]>) {
     match theme {
         ReadingTheme::Light => {}
         ReadingTheme::Sepia => {
@@ -970,18 +1215,44 @@ fn apply_theme_rgba_in_place(bytes: &mut [u8], theme: ReadingTheme) {
                 px[2] = ((u16::from(px[2]) * 212) / 255) as u8;
             }
         }
-        ReadingTheme::Dark => {
-            for px in bytes.as_chunks_mut::<4>().0 {
-                let (r, g, b) = invert_luminance_preserving_hue(px[0], px[1], px[2]);
-                px[0] = r;
-                px[1] = g;
-                px[2] = b;
+        ReadingTheme::Dark | ReadingTheme::Night => {
+            let invert = if theme == ReadingTheme::Night {
+                invert_night_mode
+            } else {
+                invert_luminance_preserving_hue
+            };
+            if let Some(mask) = image_mask
+                && mask.len() == bytes.len()
+            {
+                for (px, mpx) in bytes
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(mask.as_chunks::<4>().0.iter())
+                {
+                    let keep = mpx[3];
+                    if keep == 255 {
+                        continue;
+                    }
+                    let (orig_r, orig_g, orig_b) = (px[0], px[1], px[2]);
+                    let (ir, ig, ib) = invert(orig_r, orig_g, orig_b);
+                    px[0] = blend_u8(ir, orig_r, keep);
+                    px[1] = blend_u8(ig, orig_g, keep);
+                    px[2] = blend_u8(ib, orig_b, keep);
+                }
+            } else {
+                for px in bytes.as_chunks_mut::<4>().0 {
+                    let (r, g, b) = invert(px[0], px[1], px[2]);
+                    px[0] = r;
+                    px[1] = g;
+                    px[2] = b;
+                }
             }
         }
     }
 }
 
-/// Smart dark-mode transform: inverts perceived lightness while keeping color hue intact,
+/// Soft dark-mode transform: inverts perceived lightness while keeping color hue intact,
 /// remapping pure white -> `#1c1c20` and pure black -> `#e8e8ec`.
 fn invert_luminance_preserving_hue(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
     let rf = f32::from(r) / 255.0;
@@ -994,6 +1265,32 @@ fn invert_luminance_preserving_hue(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
 
     // Map lightness: 1.0 (white paper) -> 0.115 (dark charcoal), 0.0 (black ink) -> 0.91.
     let target_l = 0.91 - l * 0.795;
+    let delta = target_l - l;
+
+    let out_r = (rf + delta).clamp(0.0, 1.0);
+    let out_g = (gf + delta).clamp(0.0, 1.0);
+    let out_b = (bf + delta).clamp(0.0, 1.0);
+
+    (
+        (out_r * 255.0).round() as u8,
+        (out_g * 255.0).round() as u8,
+        (out_b * 255.0).round() as u8,
+    )
+}
+
+/// True night-mode transform: inverts lightness fully so white backgrounds (`#ffffff`) become
+/// pure black (`#000000`) and black ink (`#000000`) becomes pure white (`#ffffff`), while
+/// keeping chromatic hues natural.
+fn invert_night_mode(r: u8, g: u8, b: u8) -> (u8, u8, u8) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let l = 0.5 * (max + min);
+
+    let target_l = 1.0 - l;
     let delta = target_l - l;
 
     let out_r = (rf + delta).clamp(0.0, 1.0);
@@ -1038,18 +1335,41 @@ mod tests {
     }
 
     #[test]
-    fn swaps_rgba_to_bgra_and_applies_dark_theme() {
+    fn swaps_rgba_to_bgra_and_applies_dark_and_night_themes() {
         let mut light = vec![10, 20, 30, 255];
-        rgba_to_bgra_with_theme_in_place(&mut light, ReadingTheme::Light);
+        rgba_to_bgra_with_theme_in_place(&mut light, ReadingTheme::Light, None);
         assert_eq!(light, vec![30, 20, 10, 255]);
 
         let mut white_dark = vec![255, 255, 255, 255];
-        rgba_to_bgra_with_theme_in_place(&mut white_dark, ReadingTheme::Dark);
+        rgba_to_bgra_with_theme_in_place(&mut white_dark, ReadingTheme::Dark, None);
         assert!(white_dark[0] < 45 && white_dark[1] < 45 && white_dark[2] < 45);
 
         let mut black_dark = vec![0, 0, 0, 255];
-        rgba_to_bgra_with_theme_in_place(&mut black_dark, ReadingTheme::Dark);
+        rgba_to_bgra_with_theme_in_place(&mut black_dark, ReadingTheme::Dark, None);
         assert!(black_dark[0] > 210 && black_dark[1] > 210 && black_dark[2] > 210);
+
+        // Night mode maps pure white background -> pure black (#000000) and black -> pure white (#ffffff).
+        let mut white_night = vec![255, 255, 255, 255];
+        rgba_to_bgra_with_theme_in_place(&mut white_night, ReadingTheme::Night, None);
+        assert_eq!(white_night, vec![0, 0, 0, 255]);
+
+        let mut black_night = vec![0, 0, 0, 255];
+        rgba_to_bgra_with_theme_in_place(&mut black_night, ReadingTheme::Night, None);
+        assert_eq!(black_night, vec![255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn night_mode_image_mask_preserves_raster_image_pixels() {
+        // Two pixels: pixel 0 is page background (white, mask alpha = 0 -> invert to black);
+        // pixel 1 is inside a raster image (warm orange, mask alpha = 255 -> keep original).
+        let mut pixels = vec![255, 255, 255, 255, 220, 120, 40, 255];
+        let mask = vec![0, 0, 0, 0, 255, 255, 255, 255];
+        rgba_to_bgra_with_theme_in_place(&mut pixels, ReadingTheme::Night, Some(&mask));
+
+        // Pixel 0 (BGRA): pure black
+        assert_eq!(&pixels[0..4], &[0, 0, 0, 255]);
+        // Pixel 1 (BGRA): original RGB (220, 120, 40) swapped to BGRA (40, 120, 220)
+        assert_eq!(&pixels[4..8], &[40, 120, 220, 255]);
     }
 
     #[test]
