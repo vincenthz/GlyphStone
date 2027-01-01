@@ -24,8 +24,8 @@ use gpui::{
     Anchor, App, Application, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
     Focusable, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, OsAction, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SharedString, Subscription, SystemMenuType, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, point, prelude::*, px, rgb, rgba, size,
+    Subscription, SystemMenuType, Task, Window, WindowBounds, WindowOptions, actions, canvas, div,
+    point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::alert::Alert;
 use gpui_component::button::{Button, ButtonGroup, ButtonVariants as _};
@@ -51,7 +51,8 @@ use gpui_component::text::TextView;
 use gpui_component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Root, Selectable as _,
-    Sizable as _, StyledExt as _, Theme, ThemeMode, WindowExt as _, h_flex, v_flex,
+    Sizable as _, StyledExt as _, TITLE_BAR_HEIGHT, Theme, ThemeMode, TitleBar, WindowExt as _,
+    h_flex, v_flex,
 };
 use pdf_meta::{LinkTarget, OutlineItem, format_file_size};
 use pdf_store::{PdfRecord, StoredAiMessage, load_pdf_record, now_unix_secs, record_file_path};
@@ -64,7 +65,6 @@ use tab::{
     VIEWPORT_PADDING, ZOOM_STEP, clamp_zoom, spread_pages,
 };
 
-const TAB_BAR_HEIGHT: f32 = 34.0;
 const TOOLBAR_HEIGHT: f32 = 42.0;
 const FIND_BAR_HEIGHT: f32 = 40.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
@@ -1677,7 +1677,7 @@ impl PdfViewerApp {
         let chrome_h = if self.presentation_mode {
             0.0
         } else {
-            TAB_BAR_HEIGHT
+            f32::from(TITLE_BAR_HEIGHT)
                 + TOOLBAR_HEIGHT
                 + STATUS_BAR_HEIGHT
                 + if self.find_bar_open {
@@ -4295,7 +4295,8 @@ impl Render for PdfViewerApp {
         let has_selection = tab.selected_text().is_some();
 
         let ui_theme = cx.theme();
-        let title_bar_bg = ui_theme.title_bar;
+        let tab_bar_bg = ui_theme.tokens.tab_bar;
+        let toolbar_bg = ui_theme.tokens.tab_active;
         let border_color = ui_theme.border;
         let fg = ui_theme.foreground;
         let muted_fg = ui_theme.muted_foreground;
@@ -4796,113 +4797,123 @@ impl Render for PdfViewerApp {
             .size_full()
             .bg(viewport_bg)
             .text_color(fg)
-            // Tab Bar (gpui-component TabBar with drag-to-reorder, overflow menu, and context menu)
+            // Title Bar with integrated browser-style Folder Tabs (drag-to-reorder, overflow menu, context menu)
             .when(!self.presentation_mode, |root| {
                 let app_for_ctx = app_weak.clone();
                 let app_for_reorder = app_weak.clone();
                 root.child(
-                    TabBar::new("doc-tabs")
-                        .small()
-                        .menu(true)
-                        .max_width(px(220.0))
-                        .selected_index(self.active_tab)
-                        .on_click(cx.listener(|this, &idx, win, cx| {
-                            this.select_tab(idx, win, cx);
-                        }))
-                        .on_reorder(move |from, to, win, cx| {
-                            if let Some(app) = app_for_reorder.upgrade() {
-                                app.update(cx, |this, cx| {
-                                    this.reorder_tab(from, to, win, cx);
-                                });
-                            }
-                        })
-                        .context_menu(move |ix, menu, _, _| {
-                            let app_close = app_for_ctx.clone();
-                            let app_others = app_for_ctx.clone();
-                            let app_right = app_for_ctx.clone();
-                            let app_new = app_for_ctx.clone();
-                            menu.item(
-                                PopupMenuItem::new("Close Tab")
-                                    .icon(IconName::Close)
-                                    .on_click(move |_, win, cx| {
-                                        if let Some(app) = app_close.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.close_tab(ix, win, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Close Other Tabs")
-                                    .disabled(tab_count <= 1)
-                                    .on_click(move |_, win, cx| {
-                                        if let Some(app) = app_others.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.close_other_tabs(ix, win, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("Close Tabs to the Right")
-                                    .disabled(ix + 1 >= tab_count)
-                                    .on_click(move |_, win, cx| {
-                                        if let Some(app) = app_right.upgrade() {
-                                            app.update(cx, |this, cx| {
-                                                this.close_tabs_to_right(ix, win, cx);
-                                            });
-                                        }
-                                    }),
-                            )
-                            .separator()
-                            .item(
-                                PopupMenuItem::new("New Tab")
-                                    .icon(IconName::Plus)
-                                    .on_click(move |_, win, cx| {
-                                        if let Some(app) = app_new.upgrade() {
-                                            app.update(cx, |this, cx| this.new_tab(win, cx));
-                                        }
-                                    }),
-                            )
-                        })
-                        .children(tab_headers.into_iter().map(|(idx, title)| {
-                            Tab::new()
-                                .label(title)
+                    TitleBar::new()
+                        .bg(tab_bar_bg)
+                        .border_b_0()
+                        .child(
+                            TabBar::new("doc-tabs")
+                                .folder()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .bg(gpui::transparent_black())
+                                .menu(true)
+                                .max_width(px(220.0))
+                                .selected_index(self.active_tab)
+                                .last_empty_space(div().flex_1().min_w(px(24.0)).h_full())
+                                .on_click(cx.listener(|this, &idx, win, cx| {
+                                    this.select_tab(idx, win, cx);
+                                }))
+                                .on_reorder(move |from, to, win, cx| {
+                                    if let Some(app) = app_for_reorder.upgrade() {
+                                        app.update(cx, |this, cx| {
+                                            this.reorder_tab(from, to, win, cx);
+                                        });
+                                    }
+                                })
+                                .context_menu(move |ix, menu, _, _| {
+                                    let app_close = app_for_ctx.clone();
+                                    let app_others = app_for_ctx.clone();
+                                    let app_right = app_for_ctx.clone();
+                                    let app_new = app_for_ctx.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("Close Tab")
+                                            .icon(IconName::Close)
+                                            .on_click(move |_, win, cx| {
+                                                if let Some(app) = app_close.upgrade() {
+                                                    app.update(cx, |this, cx| {
+                                                        this.close_tab(ix, win, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Close Other Tabs")
+                                            .disabled(tab_count <= 1)
+                                            .on_click(move |_, win, cx| {
+                                                if let Some(app) = app_others.upgrade() {
+                                                    app.update(cx, |this, cx| {
+                                                        this.close_other_tabs(ix, win, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Close Tabs to the Right")
+                                            .disabled(ix + 1 >= tab_count)
+                                            .on_click(move |_, win, cx| {
+                                                if let Some(app) = app_right.upgrade() {
+                                                    app.update(cx, |this, cx| {
+                                                        this.close_tabs_to_right(ix, win, cx);
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new("New Tab")
+                                            .icon(IconName::Plus)
+                                            .on_click(move |_, win, cx| {
+                                                if let Some(app) = app_new.upgrade() {
+                                                    app.update(cx, |this, cx| {
+                                                        this.new_tab(win, cx)
+                                                    });
+                                                }
+                                            }),
+                                    )
+                                })
+                                .children(tab_headers.into_iter().map(|(idx, title)| {
+                                    Tab::new().label(title).suffix(
+                                        Button::new(("tab-close", idx))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(move |this, _, win, cx| {
+                                                cx.stop_propagation();
+                                                this.close_tab(idx, win, cx);
+                                            })),
+                                    )
+                                }))
                                 .suffix(
-                                    Button::new(("tab-close", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(move |this, _, win, cx| {
-                                            cx.stop_propagation();
-                                            this.close_tab(idx, win, cx);
-                                        })),
-                                )
-                        }))
-                        .suffix(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .px_1()
-                                .child(
-                                    Button::new("new-tab")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Plus)
-                                        .tooltip("New Tab (Cmd/Ctrl+T)")
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.new_tab(win, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("cmd-palette-btn")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::Search)
-                                        .tooltip("Command Palette (Cmd/Ctrl+K)")
-                                        .on_click(cx.listener(|this, _, win, cx| {
-                                            this.open_command_palette(win, cx);
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_1p5()
+                                        .child(
+                                            Button::new("new-tab")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Plus)
+                                                .tooltip("New Tab (Cmd/Ctrl+T)")
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.new_tab(win, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cmd-palette-btn")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(IconName::Search)
+                                                .tooltip("Command Palette (Cmd/Ctrl+K)")
+                                                .on_click(cx.listener(|this, _, win, cx| {
+                                                    this.open_command_palette(win, cx);
+                                                })),
+                                        ),
                                 ),
                         ),
                 )
@@ -4920,7 +4931,7 @@ impl Render for PdfViewerApp {
                         .h(px(TOOLBAR_HEIGHT))
                         .flex_none()
                         .px_2()
-                        .bg(title_bar_bg)
+                        .bg(toolbar_bg)
                         .border_b_1()
                         .border_color(border_color)
                         .flex()
@@ -6186,12 +6197,8 @@ fn open_main_window(cli_files: Vec<PathBuf>, open_url_rx: OpenUrlReceiver, cx: &
     let bounds = Bounds::centered(None, size(px(1160.), px(900.0)), cx);
     cx.open_window(
         WindowOptions {
-            titlebar: Some(TitlebarOptions {
-                title: Some(SharedString::from("GlyphStone")),
-                ..Default::default()
-            }),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
+            ..TitleBar::window_options()
         },
         move |window, cx| {
             let view = cx.new(|cx| PdfViewerApp::new(cli_files, open_url_rx, window, cx));
